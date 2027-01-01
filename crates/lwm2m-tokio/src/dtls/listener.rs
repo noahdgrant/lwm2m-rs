@@ -259,7 +259,7 @@ mod tests {
     use super::*;
     use crate::{
         PreSharedKey,
-        dtls::session::{Proof, Session, Setup},
+        dtls::session::{ClientOptions, Proof, Session, Setup},
     };
 
     /// Whether a handshake begins with a new client that has sent back its cookie.
@@ -269,9 +269,10 @@ mod tests {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             socket.connect(address).await.unwrap();
             let key = PreSharedKey::new([1; 16]).unwrap();
-            let setup = Setup::client(Proof::PreSharedKey(b"device".into(), key), None, None, None);
+            let proof = Proof::PreSharedKey(b"device".into(), key);
+            let setup = Setup::client(proof, ClientOptions::default());
             let now = Instant::now().into_std();
-            let (mut session, output) = Session::client(&setup, now).unwrap();
+            let (mut session, output) = Session::client(&setup, None, now).unwrap();
             socket.send(&output.send[0]).await.unwrap();
             let mut cookie = [0; 2048];
             let length = socket.recv(&mut cookie).await.unwrap();

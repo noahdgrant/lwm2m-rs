@@ -78,8 +78,10 @@
 //! take the place of [`UdpConnector`] and [`UdpServer`]: DTLS 1.2, with a pre-shared key, a raw
 //! public key or a certificate for each client. What to know of it:
 //!
-//! - There are no Connection IDs (RFC 9146) and sessions are not resumed. A client whose address
-//!   changes does a full handshake. It [notices](UdpConnector#when-the-device-gets-another-address)
+//! - There are no Connection IDs (RFC 9146), so a client whose address changes does another handshake. It
+//!   goes on with its last session, if the server still has that, which needs no public keys and fewer
+//!   messages (RFC 7925, section 7). Nothing of a session is stored, so after a restart the handshake is a
+//!   full one. The client [notices](UdpConnector#when-the-device-gets-another-address)
 //!   a new address of its own soon, but one that a NAT gives it only when its next Update gets no
 //!   answer. Until then the server cannot reach it.
 //! - The specification asks a server for TLS_PSK_WITH_AES_128_CBC_SHA256 and
@@ -185,7 +187,8 @@ pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_
 pub use dtls::{
     Certificate, CertificateChecks, CertificateKeyPair, DtlsConfig, DtlsConnection, DtlsConnector,
     DtlsCredentials, DtlsDevice, DtlsError, DtlsHandle, DtlsIdentity, DtlsListener, DtlsPeer,
-    DtlsServer, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey, ServerCertificate,
+    DtlsServer, DtlsSession, DtlsSessionStore, EndpointIsIdentity, PreSharedKey, RawKeyPair,
+    RawPublicKey, ServerCertificate,
 };
 pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 #[cfg(feature = "dtls")]

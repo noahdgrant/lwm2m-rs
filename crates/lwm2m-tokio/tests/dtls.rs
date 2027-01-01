@@ -25,8 +25,9 @@ use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{
     AccountConnector, Alert, Certificate, CertificateChecks, CertificateKeyPair, Client,
     ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsError,
-    DtlsIdentity, DtlsPeer, DtlsServer, Endpoint, EndpointEvent, Notification, PreSharedKey,
-    RawKeyPair, RawPublicKey, Server, ServerCertificate, ServerTransport,
+    DtlsIdentity, DtlsPeer, DtlsServer, DtlsSession, DtlsSessionStore, Endpoint, EndpointEvent,
+    Notification, PreSharedKey, RawKeyPair, RawPublicKey, Server, ServerCertificate,
+    ServerTransport,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
 
@@ -94,6 +95,40 @@ async fn bind_for_all() -> DtlsServer {
     DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default())
         .await
         .unwrap()
+}
+
+/// The sessions of a server. Each full handshake makes one, and no other handshake does.
+#[derive(Clone, Default)]
+struct Kept(Arc<Mutex<Vec<DtlsSession>>>);
+
+impl DtlsSessionStore for Kept {
+    fn insert(&self, session: DtlsSession) {
+        self.0.lock().unwrap().push(session);
+    }
+
+    fn get(&self, id: &[u8]) -> Option<DtlsSession> {
+        let sessions = self.0.lock().unwrap();
+        sessions.iter().find(|session| session.id() == id).cloned()
+    }
+
+    fn remove(&self, _: &[u8]) {
+        panic!("no session fails here");
+    }
+}
+
+impl Kept {
+    /// A server with pre-shared keys that keeps its sessions here.
+    async fn bind(&self) -> DtlsServer {
+        let credentials = DtlsCredentials::new().with_pre_shared_keys(key);
+        let credentials = credentials.with_session_store(self.clone());
+        let server =
+            DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default());
+        server.await.unwrap()
+    }
+
+    fn full_handshakes(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
 }
 
 async fn serve(transport: DtlsServer) -> (Server<DtlsPeer>, Events<Event<DtlsPeer>>, SocketAddr) {
@@ -510,8 +545,8 @@ async fn read_until_registered_anew(
 /// RFC 9325, section 4.4, and LwM2M Transport 1.1, section 6.4.3.
 #[tokio::test]
 async fn a_client_replaces_a_session_that_has_sent_as_much_as_its_key_is_good_for() {
-    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
-    let (server, mut at_server, address) = serve(transport).await;
+    let kept = Kept::default();
+    let (server, mut at_server, address) = serve(kept.bind().await).await;
     let connector = connector(address, "device").worn_after(20);
     let (_client, mut events) = start_with(connector, Register::new("device", 300)).await;
     registered(&mut events).await;
@@ -522,12 +557,14 @@ async fn a_client_replaces_a_session_that_has_sent_as_much_as_its_key_is_good_fo
         let is_fine = matches!(event, ClientEvent::Client(Said::Registered));
         assert!(is_fine, "{event:?}");
     }
+    // The next session goes on with the secret of the last, and has other keys (RFC 5246, section 6.3).
+    assert_eq!(kept.full_handshakes(), 1);
 }
 
 #[tokio::test]
 async fn an_endpoint_replaces_a_session_that_has_sent_as_much_as_its_key_is_good_for() {
-    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
-    let (server, mut at_server, address) = serve(transport).await;
+    let kept = Kept::default();
+    let (server, mut at_server, address) = serve(kept.bind().await).await;
     let credentials = Credentials::PreSharedKey {
         identity: "device".into(),
         key: vec![1; 16],
@@ -563,6 +600,69 @@ async fn an_endpoint_replaces_a_session_that_has_sent_as_much_as_its_key_is_good
         is_registered(event);
     }
     assert!(count >= 2);
+    assert_eq!(kept.full_handshakes(), 1);
+}
+
+/// RFC 7925, section 7.
+#[tokio::test]
+async fn a_connector_goes_on_with_the_session_of_its_last_connection() {
+    let (kept, other) = (Kept::default(), Kept::default());
+    let (_server, _events, address) = serve(kept.bind().await).await;
+    let connect = async |connector: &DtlsConnector| {
+        let connecting = connector.connect(ProtocolVersion::V1_1);
+        timeout(SOON, connecting).await.unwrap()
+    };
+    let connector = connector(address, "device");
+    for is_resumed in [false, true, true] {
+        let connection = connect(&connector).await.unwrap();
+        assert_eq!(connection.is_resumed(), is_resumed);
+    }
+    let connector = connector.without_resumption();
+    for _ in 0..2 {
+        assert!(!connect(&connector).await.unwrap().is_resumed());
+    }
+    assert_eq!(kept.full_handshakes(), 3);
+    // That of another server is of no use to one.
+    let (_server, _events, elsewhere) = serve(other.bind().await).await;
+    let connector = self::connector(elsewhere, "device");
+    assert!(!connect(&connector).await.unwrap().is_resumed());
+}
+
+/// RFC 5246, section 7.2.2, has it so after a fatal alert. Here it is so whatever the reason, as the
+/// session may be why the handshake failed.
+#[tokio::test]
+async fn after_a_handshake_that_failed_the_next_one_is_a_full_one() {
+    let kept = Kept::default();
+    let mut server = kept.bind().await;
+    let address = server.local_addr().unwrap();
+    let connector = connector(address, "device");
+    // The server only does something while it receives.
+    let mut buffer = [0; 100];
+    let connection = tokio::select! {
+        connection = connector.connect(ProtocolVersion::V1_1) => connection.unwrap(),
+        received = server.receive(&mut buffer) => panic!("{received:?}"),
+    };
+    drop(connection);
+    // Somebody else answers there, with the alert internal_error.
+    drop(server);
+    let socket = UdpSocket::bind(address).await.unwrap();
+    let forger = tokio::spawn(async move {
+        loop {
+            let (_, from) = socket.recv_from(&mut [0; 2048]).await.unwrap();
+            socket.send_to(&plain_alert(80), from).await.unwrap();
+        }
+    });
+    let failed = timeout(SOON, connector.connect(ProtocolVersion::V1_1)).await;
+    assert!(failed.unwrap().is_err());
+    forger.abort();
+    let _ = forger.await;
+
+    let credentials = DtlsCredentials::new().with_pre_shared_keys(key);
+    let credentials = credentials.with_session_store(kept.clone());
+    let server = DtlsServer::bind_with_credentials(address, credentials, DtlsConfig::default());
+    let (_server, _events, _) = serve(server.await.unwrap()).await;
+    let connection = timeout(SOON, connector.connect(ProtocolVersion::V1_1)).await;
+    assert!(!connection.unwrap().unwrap().is_resumed());
 }
 
 #[tokio::test]

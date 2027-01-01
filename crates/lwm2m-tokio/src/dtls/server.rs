@@ -58,16 +58,48 @@ pub struct DtlsConfig {
     /// lifetime of registrations: a client whose session has ended is not told if it sleeps, and
     /// finds out when its next Update gets no answer.
     pub idle_timeout: Duration,
+    /// How many sessions are kept for clients that come back, so that they need no full handshake (RFC
+    /// 7925, section 7). Past it the oldest goes. With 0 there are none, and every handshake is a full one.
+    ///
+    /// Only a client that has proved who it is has one, and it has one only, the newest. It is kept
+    /// for 24 hours from its full handshake at most (RFC 5246, appendix F.1.4), also when the client is
+    /// gone, and only in memory. So whoever got to read the memory of the server could read what was sent
+    /// in these sessions, also where the cipher suite has forward secrecy.
+    ///
+    /// Each takes less than 1 kB, and what the client shows: its raw public key, or its certificate with
+    /// those of authorities, which can have 16 kB in all.
+    ///
+    /// A client that comes back is asked for nothing, but [`DtlsCredentials`] are asked about it as in a
+    /// full handshake. So one whose key is another, or is not there any more, does not get in.
+    ///
+    /// It is not used with a store that the application has
+    /// ([`DtlsCredentials::with_session_store`]).
+    pub max_kept_sessions: usize,
+    /// Whether clients that want them get tickets (RFC 5077): what the server would keep of a session,
+    /// sealed with a key that only the server has. For those the server keeps nothing. It is `false` by
+    /// default, as it is only of use to a server with little memory, and has these costs:
+    ///
+    /// - Whoever got to know the key could read what was sent in all those sessions. The server makes a new one
+    ///   every 24 hours and wipes it after another 24 (RFC 9325, section 3.4). It is in memory only, so
+    ///   after a restart no ticket is good any more.
+    /// - A ticket cannot be taken back, so a session that has failed can still be gone on with. The
+    ///   credentials are asked all the same.
+    ///
+    /// A client that does not want tickets, or whose ticket would be too long, can have a session that is kept
+    /// here.
+    pub session_tickets: bool,
 }
 
 impl Default for DtlsConfig {
     /// 200 handshakes, 10,000 sessions and 25 hours, for the 24 of a registration that does not
-    /// say its lifetime.
+    /// say its lifetime. 10,000 sessions are kept, and there are no tickets.
     fn default() -> Self {
         Self {
             max_handshakes: 200,
             max_sessions: 10_000,
             idle_timeout: Duration::from_secs(25 * 60 * 60),
+            max_kept_sessions: 10_000,
+            session_tickets: false,
         }
     }
 }
@@ -211,7 +243,7 @@ impl DtlsServer {
     /// not. The alert for a wrong key does not show a difference, but the server
     /// does nothing else meanwhile, so how long it takes to answer anything else can show it, and with
     /// that whether the identity is known. What it reads there can change at any time. A session that
-    /// was made with a key goes on when that key is gone.
+    /// was made with a key goes on when that key is gone, but the client cannot come back with it.
     ///
     /// # Panics
     ///

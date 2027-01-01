@@ -152,6 +152,19 @@ pub struct Own {
     pub certificate: Option<CertificateKeyPair>,
 }
 
+/// What a client can have beside its proof.
+#[derive(Default)]
+pub struct ClientOptions<'a> {
+    /// What it offers in place of all the cipher suites that go with its proof.
+    pub suites: Option<&'a [Dtls12CipherSuite]>,
+    /// What it asks for, which is one of [`name_to_ask_for`](lwm2m_core::dtls::name_to_ask_for). With a
+    /// certificate it is that of the [`Verifier`].
+    pub server_name: Option<String>,
+    pub worn_after: Option<u64>,
+    /// Whether the next client can go on with its session.
+    pub keeps_session: bool,
+}
+
 impl Setup {
     /// `config` has the pre-shared keys, if there are any.
     pub fn new(config: ConfigBuilder, own: Option<(Own, Arc<dyn PeerVerifier>)>) -> Self {
@@ -169,16 +182,15 @@ impl Setup {
         }
     }
 
-    /// Of a client. It offers these cipher suites, or all that go with its proof. It asks for this name,
-    /// which is one of [`name_to_ask_for`](lwm2m_core::dtls::name_to_ask_for). With a certificate it is
-    /// that of the [`Verifier`].
-    pub fn client(
-        proof: Proof,
-        suites: Option<&[Dtls12CipherSuite]>,
-        server_name: Option<String>,
-        worn_after: Option<u64>,
-    ) -> Self {
-        let mut config = configure();
+    /// Of a client.
+    pub fn client(proof: Proof, options: ClientOptions<'_>) -> Self {
+        let ClientOptions {
+            suites,
+            server_name,
+            worn_after,
+            keeps_session,
+        } = options;
+        let mut config = configure().keep_session(keeps_session);
         if let Some(records) = worn_after {
             config = config.aead_encryption_limit(records);
         }
@@ -322,10 +334,18 @@ impl Session {
         }
     }
 
-    pub fn client(setup: &Setup, now: Instant) -> Result<(Self, Output), Error> {
+    /// Of a client, which asks its server to go on with the `last` session, if that can still be. If it
+    /// cannot, or the server does not, the handshake is a full one.
+    pub fn client(
+        setup: &Setup,
+        last: Option<&dtls::Session>,
+        now: Instant,
+    ) -> Result<(Self, Output), Error> {
         let mut dtls = setup.make(now)?;
-        dtls.handle_timeout(now)?;
         dtls.set_active(true);
+        if let Some(last) = last {
+            dtls.resume(last);
+        }
         let mut session = Self::new(dtls, now);
         let output = session.handle_timeout(now);
         Ok((session, output))
@@ -358,6 +378,16 @@ impl Session {
             identity: self.shown.take()?,
             endpoint: self.dtls.peer_name().map(Arc::from),
         })
+    }
+
+    /// What the next client can go on with, if the server lets it.
+    pub fn kept(&self) -> Option<dtls::Session> {
+        self.dtls.session()
+    }
+
+    /// Whether it goes on with an earlier one.
+    pub fn is_resumed(&self) -> bool {
+        self.dtls.is_resumed()
     }
 
     /// Whether this side has started it.

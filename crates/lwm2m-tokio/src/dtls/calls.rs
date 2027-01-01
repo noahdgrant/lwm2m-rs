@@ -8,7 +8,7 @@ use super::{
     DtlsPeer,
     credentials::{Claim, Expected},
     names::ServerName,
-    session::{Output, Own, Proof, Session, Setup, io_error},
+    session::{ClientOptions, Output, Own, Proof, Session, Setup, io_error},
     sessions::{MAX_HANDSHAKE_DATAGRAM, Made, Sessions, Timer},
 };
 use crate::{Alert, UdpPeer};
@@ -93,7 +93,7 @@ impl Sessions {
             let error = "too many handshakes with devices are under way";
             return Err(io::Error::new(io::ErrorKind::QuotaExceeded, error));
         }
-        let (session, output) = Session::client(&setup, now).map_err(io_error)?;
+        let (session, output) = Session::client(&setup, None, now).map_err(io_error)?;
         self.count += 1;
         let number = self.count;
         let timer = session.timeout;
@@ -135,7 +135,14 @@ impl Sessions {
                 let claim = Claim::with_pre_shared_key(identity);
                 let name = claim.endpoint.as_deref().and_then(name);
                 let proof = Proof::PreSharedKey(identity.clone(), key);
-                let setup = Setup::client(proof, suites, name, None);
+                let setup = Setup::client(
+                    proof,
+                    ClientOptions {
+                        suites,
+                        server_name: name,
+                        ..ClientOptions::default()
+                    },
+                );
                 return Ok((setup, Some(claim)));
             }
             Who::RawPublicKey(endpoint) => {

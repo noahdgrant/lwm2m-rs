@@ -211,6 +211,16 @@ impl AccountConnector {
             Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.outlast_alerts())),
         })
     }
+
+    /// Has each connection over DTLS start with a full handshake: see
+    /// [`DtlsConnector::without_resumption`]. Without DTLS it changes nothing.
+    #[cfg(feature = "dtls")]
+    pub fn without_resumption(self) -> Self {
+        Self(match self.0 {
+            Kind::Udp(connector) => Kind::Udp(connector),
+            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.without_resumption())),
+        })
+    }
 }
 
 #[cfg(feature = "dtls")]
@@ -274,6 +284,13 @@ impl Connector for AccountConnector {
             Kind::Udp(connector) => connector.server_host(),
             #[cfg(feature = "dtls")]
             Kind::Dtls(connector) => connector.server_host(),
+        }
+    }
+
+    #[cfg(feature = "dtls")]
+    fn go_on_from(&mut self, earlier: &Self) {
+        if let (Kind::Dtls(connector), Kind::Dtls(earlier)) = (&mut self.0, &earlier.0) {
+            connector.go_on_from(earlier);
         }
     }
 }

@@ -118,6 +118,19 @@ pub trait Connector: Send + Sync + 'static {
     fn server_host(&self) -> Option<&str> {
         None
     }
+
+    /// Takes over what an `earlier` connector of the same account has left for the next connection, such
+    /// as a DTLS session to go on with. An [`Endpoint`](crate::Endpoint) calls it, as it has a connector
+    /// made for each connection. What belongs to another server or to other credentials must not be taken.
+    /// By default nothing is.
+    ///
+    /// A connector that wraps another has to pass this on.
+    fn go_on_from(&mut self, earlier: &Self)
+    where
+        Self: Sized,
+    {
+        let _ = earlier;
+    }
 }
 
 /// What comes over a [`Connection`].

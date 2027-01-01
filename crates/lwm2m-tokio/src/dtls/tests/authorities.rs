@@ -972,7 +972,11 @@ fn a_client_offers_only_the_cipher_suites_that_it_is_told_to() {
     let verifier = signed_by_root().verifier("example.com").unwrap();
     let proof = Proof::Certificate(own(&device(), &DEVICE), verifier);
     let suites = proof.suites(&[0xC02B, 0xC0A8]);
-    let mut device = Device::start(HERE, &Setup::client(proof, Some(&suites), None, None), now);
+    let options = ClientOptions {
+        suites: Some(&suites),
+        ..ClientOptions::default()
+    };
+    let mut device = Device::start(HERE, &Setup::client(proof, options), now);
     let hello = device.sent.concat();
     let suite = |number: [u8; 2]| hello.windows(2).any(|part| part == number);
     assert!(suite([0xC0, 0x2B]) && !suite([0xC0, 0xAE]) && !suite([0xC0, 0xA8]));
@@ -1070,7 +1074,11 @@ async fn more_authorities_than_can_be_shown_are_refused_at_once() {
         |own| DtlsConnector::with_certificate("example.com:5684", own, signed_by_root());
     let start = |own| {
         let verifier = signed_by_root().verifier("example.com").unwrap();
-        Session::client(&client(Proof::Certificate(own, verifier)), Instant::now())
+        Session::client(
+            &client(Proof::Certificate(own, verifier)),
+            None,
+            Instant::now(),
+        )
     };
 
     let (most, _) = with_authorities(&device(), &DEVICE, MAX_AUTHORITIES);

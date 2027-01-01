@@ -1,4 +1,9 @@
-use std::{collections::VecDeque, fmt, io, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt, io,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use dtls::{Error, ReceivedAlert, crypto::Dtls12CipherSuite};
 use lwm2m_core::{
@@ -10,7 +15,7 @@ use tokio::time::{Instant, sleep_until};
 use super::{
     CertificateKeyPair, DtlsCredentials, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair,
     RawPublicKey, ServerCertificate,
-    session::{MAX_DATAGRAM, Output, Proof, Session, Setup, io_error},
+    session::{ClientOptions, MAX_DATAGRAM, Output, Proof, Session, Setup, io_error},
     trust::Stored,
 };
 use crate::{Alert, Connection, Connector, Received, UdpConnection, UdpConnector, udp::copy};
@@ -21,7 +26,10 @@ const CLOSE_NOTIFY: Alert = Alert(0);
 /// Connects a client to its server over DTLS 1.2, with a pre-shared key, raw public keys or
 /// certificates. It has one of the three, and connects to no server that has only the others.
 ///
-/// Each connection starts with a full handshake, which has 60 seconds. When the server ends it with
+/// Each connection starts with a handshake, which has 60 seconds. It goes on with the session of the
+/// connection before, if the server still has that, which needs no public keys and fewer messages (RFC
+/// 7925, section 7, and LwM2M Transport 1.1, section 6.5). [`without_resumption`](Self::without_resumption)
+/// turns that off. When the server ends it with
 /// an alert it is over at once for a client of LwM2M 1.1 (LwM2M Transport 1.1, section 5.2.9), with
 /// an error of the kind [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) that has the
 /// [`Alert`]. **Anyone can forge one**, and so keep the client from connecting: see
@@ -47,7 +55,13 @@ pub struct DtlsConnector {
     server_name: Option<String>,
     outlasts_alerts: bool,
     worn_after: Option<u64>,
+    resumes: bool,
+    /// The last session with the server.
+    last: LastSession,
 }
+
+/// The session that the next connection can go on with. Connectors of the same server share it.
+type LastSession = Arc<Mutex<Option<dtls::Session>>>;
 
 impl fmt::Debug for DtlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -107,7 +121,40 @@ impl DtlsConnector {
             server_name: None,
             outlasts_alerts: false,
             worn_after: None,
+            resumes: true,
+            last: LastSession::default(),
         }
+    }
+
+    /// Has each connection start with a full handshake.
+    ///
+    /// Without this the connector has the secret of the last session in memory, for the next connection,
+    /// until it is dropped. A server takes the session for 24 hours at most (RFC 5246, appendix F.1.4).
+    /// Nothing stores it. Whoever got to know it could read all that is sent in these connections, also
+    /// where the cipher suite has forward secrecy, which only begins again with a full handshake. Such a
+    /// handshake follows by itself when one that goes on with a session has failed, or when the
+    /// credentials are others.
+    ///
+    /// RFC 7925, section 7, says that small devices have to be able to resume a session, as it saves
+    /// them time and energy.
+    pub fn without_resumption(self) -> Self {
+        Self {
+            resumes: false,
+            ..self
+        }
+    }
+
+    /// Goes on with what this other connector has, if that is for the same server with the same
+    /// credentials.
+    pub(crate) fn go_on_from(&mut self, earlier: &Self) {
+        if self.is_same(earlier) {
+            self.last = Arc::clone(&earlier.last);
+        }
+    }
+
+    fn last(&self) -> std::sync::MutexGuard<'_, Option<dtls::Session>> {
+        // Nothing here panics half way.
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Has each session be replaced after this many records, and not after the 2^23 that are the
@@ -187,12 +234,17 @@ impl DtlsConnector {
 
     /// What its sessions are made with, for a client of this version.
     pub(super) fn setup(&self, version: ProtocolVersion) -> Setup {
-        let (suites, name) = (self.suites.as_deref(), self.server_name.clone());
         let proof = match self.proof.clone() {
             Proof::Certificate(own, server) => Proof::Certificate(own, server.of_version(version)),
             proof => proof,
         };
-        Setup::client(proof, suites, name, self.worn_after)
+        let options = ClientOptions {
+            suites: self.suites.as_deref(),
+            server_name: self.server_name.clone(),
+            worn_after: self.worn_after,
+            keeps_session: self.resumes,
+        };
+        Setup::client(proof, options)
     }
 
     /// The same with the roles of DTLS the other way round: what this side takes when that server
@@ -258,8 +310,31 @@ impl Connector for DtlsConnector {
 
     async fn connect(&self, version: ProtocolVersion) -> io::Result<DtlsConnection> {
         let udp = self.udp.connect(version).await?;
+        let connected = self.handshake(udp, version).await;
+        // After one that failed the next is a full one. What is dropped half way has not failed.
+        *self.last() = (connected.as_ref().ok()).and_then(|connection| connection.session.kept());
+        connected
+    }
+
+    fn server_host(&self) -> Option<&str> {
+        self.udp.server_host()
+    }
+
+    fn go_on_from(&mut self, earlier: &Self) {
+        Self::go_on_from(self, earlier);
+    }
+}
+
+impl DtlsConnector {
+    async fn handshake(
+        &self,
+        udp: UdpConnection,
+        version: ProtocolVersion,
+    ) -> io::Result<DtlsConnection> {
         let now = Instant::now().into_std();
-        let (session, output) = Session::client(&self.setup(version), now).map_err(io_error)?;
+        let last = self.last().clone().filter(|_| self.resumes);
+        let started = Session::client(&self.setup(version), last.as_ref(), now);
+        let (session, output) = started.map_err(io_error)?;
         let mut connection = DtlsConnection {
             udp,
             session,
@@ -281,10 +356,6 @@ impl Connector for DtlsConnector {
         }
         connection.flush().await;
         Ok(connection)
-    }
-
-    fn server_host(&self) -> Option<&str> {
-        self.udp.server_host()
     }
 }
 
@@ -319,6 +390,11 @@ impl fmt::Debug for DtlsConnection {
 }
 
 impl DtlsConnection {
+    /// Whether it goes on with the session of an earlier connection, and did no full handshake.
+    pub fn is_resumed(&self) -> bool {
+        self.session.is_resumed()
+    }
+
     /// The error of a handshake, with the alerts that came during it. A fatal one is why nothing else
     /// came, and hides no other reason.
     fn with_alerts(&self, error: io::Error) -> io::Error {

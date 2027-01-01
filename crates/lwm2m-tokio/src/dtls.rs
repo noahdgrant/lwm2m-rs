@@ -11,6 +11,7 @@ mod raw;
 mod server;
 mod session;
 mod sessions;
+mod store;
 mod trust;
 
 use std::fmt;
@@ -26,6 +27,7 @@ pub use credentials::{DtlsCredentials, DtlsIdentity};
 pub use listener::DtlsListener;
 pub use raw::{RawKeyPair, RawPublicKey};
 pub use server::{DtlsConfig, DtlsHandle, DtlsPeer, DtlsServer};
+pub use store::{DtlsSession, DtlsSessionStore};
 pub(crate) use trust::Stored;
 pub use trust::{CertificateChecks, ServerCertificate};
 

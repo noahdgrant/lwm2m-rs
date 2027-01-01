@@ -210,6 +210,7 @@ impl<O: Objects> Endpoint<O> {
             store: Box::new(|_, _, _| Box::pin(ready(Ok(())))),
             storing: None,
             links: HashMap::new(),
+            connectors: HashMap::new(),
             accept: None,
             accepted: None,
             accept_buffer: Vec::new(),
@@ -414,6 +415,8 @@ pub struct EndpointDriver<C: Connector, O> {
     /// event once that is done.
     storing: Option<(Event, Storing)>,
     links: HashMap<Peer, Line<C::Connection>>,
+    /// The last connector of each server, for what it leaves the next one.
+    connectors: HashMap<Peer, Arc<C>>,
     /// Where the bootstrap server can connect to the device, if the application lets it.
     accept: Option<Accept<C>>,
     /// The bootstrap server, while it has a session there. It has no other connection then.
@@ -563,6 +566,8 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 }
             }
             self.replace_worn();
+            let is_there = |peer: &Peer| self.endpoint.security_instance(*peer).is_some();
+            self.connectors.retain(|peer, _| is_there(peer));
             if !self.endpoint.is_active() {
                 for reply in self.deregistering.drain(..) {
                     let _ = reply.send(self.deregistered.clone());
@@ -736,9 +741,14 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             return;
         };
         let link = match connector {
-            Ok(connector) => {
+            Ok(mut connector) => {
+                if let Some(earlier) = self.connectors.get(&peer) {
+                    connector.go_on_from(earlier);
+                }
+                let connector = Arc::new(connector);
                 let mut link = Link::Down;
-                link.connect(&Arc::new(connector), self.version);
+                link.connect(&connector, self.version);
+                self.connectors.insert(peer, connector);
                 link
             }
             Err(error) => Link::Connecting(Box::pin(async { Err(error) })),

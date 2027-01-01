@@ -10,7 +10,8 @@ use std::{
 };
 
 use dtls::{
-    HelloVerdict, NamedGroup, PeerVerifier, VerifiedClientHello,
+    HelloVerdict, MemorySessionStore, NamedGroup, PeerVerifier, SessionStore, SessionTicketKey,
+    VerifiedClientHello,
     crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
     verify_client_hello,
 };
@@ -47,12 +48,18 @@ const GROUPS: [NamedGroup; 3] = [
     NamedGroup::Secp384r1,
 ];
 
+/// How long a key makes session tickets. For as long again it opens them, and then it has to be gone
+/// (RFC 9325, section 3.4).
+const TICKET_KEY_TIME: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// A session is found by the address its datagrams come from. With Connection IDs (RFC 9146) it
 /// will be found by those as well, and move: only this type would change.
 pub struct Sessions {
     pub(super) limits: DtlsConfig,
     /// `None` while no handshake is taken.
     pub(super) trust: Option<Arc<Trust>>,
+    /// What session tickets are sealed with, from the newest. There is none without tickets.
+    ticket_keys: Vec<SessionTicketKey>,
     /// Whether all clients are the same one, so that a new session replaces any other.
     has_one_client: bool,
     /// What the secrets of the cookies are made of, and since when.
@@ -85,10 +92,14 @@ pub struct Trust {
     pub own: Own,
     /// What it takes, and offers a device that it connects to. `None` is all but those with CBC.
     pub suites: Option<Vec<Dtls12CipherSuite>>,
+    has_pre_shared_keys: bool,
+    /// The sessions that clients can go on with.
+    store: Option<Arc<dyn SessionStore>>,
 }
 
 impl Trust {
-    fn new(credentials: DtlsCredentials) -> Self {
+    /// It keeps this many sessions, if the application does not have a store for them.
+    fn new(credentials: DtlsCredentials, max_kept_sessions: usize) -> Self {
         let every_suite = credentials.has_cbc().then(suites_with_cbc);
         let DtlsCredentials {
             pre_shared_keys,
@@ -97,6 +108,7 @@ impl Trust {
             owners,
             suites,
             without_cbc: _,
+            store,
         } = credentials;
         let (raw_public_key, endpoints) = raw_public_keys.unzip();
         let own = Own {
@@ -107,23 +119,56 @@ impl Trust {
         // The library needs one of the two. Without any, no key is found.
         let has_pre_shared_keys = pre_shared_keys.is_some() || !has_own;
         let clients = Arc::new(Clients::new(pre_shared_keys, endpoints, owners));
+        let suites = suites.or(every_suite);
+        let in_memory = || Arc::new(MemorySessionStore::new(max_kept_sessions)) as _;
+        let store =
+            (store.map(|given| given as _)).or_else(|| (max_kept_sessions > 0).then(in_memory));
+        Self::with(clients, own, suites, has_pre_shared_keys, store, &[])
+    }
+
+    /// The same one, which gives tickets with the first of these keys and takes those of all.
+    fn with_ticket_keys(&self, keys: &[SessionTicketKey]) -> Self {
+        Self::with(
+            self.clients.clone(),
+            self.own.clone(),
+            self.suites.clone(),
+            self.has_pre_shared_keys,
+            self.store.clone(),
+            keys,
+        )
+    }
+
+    fn with(
+        clients: Arc<Clients>,
+        own: Own,
+        suites: Option<Vec<Dtls12CipherSuite>>,
+        has_pre_shared_keys: bool,
+        store: Option<Arc<dyn SessionStore>>,
+        ticket_keys: &[SessionTicketKey],
+    ) -> Self {
         let mut config = configure()
             .handshake_timeout(SERVER_HANDSHAKE_TIMEOUT)
             .kx_groups(&GROUPS)
-            .max_handshake_bytes(MAX_HANDSHAKE_BYTES);
+            .max_handshake_bytes(MAX_HANDSHAKE_BYTES)
+            .session_ticket_keys(ticket_keys);
+        if let Some(store) = &store {
+            config = config.session_store(store.clone());
+        }
         if has_pre_shared_keys {
             config = config.with_psk_server(None, clients.clone());
         }
-        let suites = suites.or(every_suite);
         if let Some(suites) = &suites {
             config = config.dtls12_cipher_suites(suites);
         }
+        let has_own = own.raw_public_key.is_some() || own.certificate.is_some();
         let shown = has_own.then(|| (own.clone(), clients.clone() as Arc<dyn PeerVerifier>));
         Self {
             setup: Setup::new(config, shown),
             clients,
             own,
             suites,
+            has_pre_shared_keys,
+            store,
         }
     }
 }
@@ -177,6 +222,8 @@ pub enum Timer {
     Call(UdpPeer),
     Session(u64),
     Farewell(UdpPeer),
+    /// It is time for another key for tickets.
+    TicketKey,
 }
 
 impl Sessions {
@@ -186,9 +233,12 @@ impl Sessions {
     pub fn new(limits: DtlsConfig, credentials: DtlsCredentials, now: Instant) -> Self {
         let mut cookie_key = [0; 32];
         getrandom::fill(&mut cookie_key).expect("the operating system should give randomness");
-        Self {
+        let trust = Trust::new(credentials, limits.max_kept_sessions);
+        let has_tickets = limits.session_tickets;
+        let mut sessions = Self {
             limits,
-            trust: Some(Arc::new(Trust::new(credentials))),
+            trust: Some(Arc::new(trust)),
+            ticket_keys: Vec::new(),
             has_one_client: false,
             cookie_key: (cookie_key, now),
             handshakes: BTreeMap::new(),
@@ -203,7 +253,31 @@ impl Sessions {
             count: 0,
             send: VecDeque::new(),
             received: VecDeque::new(),
+        };
+        if has_tickets {
+            sessions.renew_ticket_key(now);
         }
+        sessions
+    }
+
+    /// Makes a new key for session tickets, and drops the one before the last, which wipes it.
+    fn renew_ticket_key(&mut self, now: Instant) {
+        self.ticket_keys.truncate(1);
+        // Without randomness there are no new tickets.
+        if let Ok(key) = SessionTicketKey::new(&default_provider(), now) {
+            self.ticket_keys.insert(0, key);
+        }
+        if let Some(trust) = &mut self.trust {
+            *trust = Arc::new(trust.with_ticket_keys(&self.ticket_keys));
+        }
+        let next = now.checked_add(TICKET_KEY_TIME);
+        (self.timers).extend(next.map(|at| (at, Timer::TicketKey)));
+    }
+
+    /// How many keys there are for tickets.
+    #[cfg(test)]
+    pub fn ticket_keys(&self) -> usize {
+        self.ticket_keys.len()
     }
 
     /// Of a device that lets its bootstrap server connect. It has at most one session, the last that
@@ -213,6 +287,9 @@ impl Sessions {
             max_handshakes,
             max_sessions: 1,
             idle_timeout,
+            // Each is for one bootstrap.
+            max_kept_sessions: 0,
+            session_tickets: false,
         };
         Self {
             trust: None,
@@ -230,7 +307,7 @@ impl Sessions {
         credentials: DtlsCredentials,
         now: Instant,
     ) {
-        self.start(from, hello, &Trust::new(credentials), now);
+        self.start(from, hello, &Trust::new(credentials, 0), now);
     }
 
     /// Takes a datagram that came from this address. It gives a hello that a handshake can begin with, when
@@ -297,6 +374,7 @@ impl Sessions {
                 Timer::Session(number) => self.end(number, true),
                 Timer::Farewell(address) => self.remind(address, now),
                 Timer::Call(address) => self.call_again(address, now),
+                Timer::TicketKey => self.renew_ticket_key(now),
                 Timer::Handshake(address) => {
                     if let Some(handshake) = self.handshakes.get_mut(&address) {
                         let output = handshake.session.handle_timeout(now);

@@ -8,6 +8,7 @@ use super::{
     Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
     names::{Forms, ServerName},
     raw::Hex,
+    store::{DtlsSessionStore, Given},
     trust::{Shown, Verifier},
 };
 
@@ -48,6 +49,8 @@ pub struct DtlsCredentials {
     pub(super) suites: Option<Vec<Dtls12CipherSuite>>,
     /// Whether clients and devices that have nothing better than a cipher suite with CBC are refused.
     pub(super) without_cbc: bool,
+    /// Where sessions are kept, if not as [`DtlsConfig`](crate::DtlsConfig) says.
+    pub(super) store: Option<Arc<Given>>,
 }
 
 /// Whose certificates are taken.
@@ -94,7 +97,7 @@ impl DtlsCredentials {
     /// client has proved that it has the private key. Public keys are not secret, and whoever shows
     /// one learns from the answer whether the server knows it.
     ///
-    /// It is only asked in a handshake. When a key is removed, or gets another name, a session that
+    /// It is only asked in a handshake, also in one that goes on with an earlier session. When a key is removed, or gets another name, a session that
     /// was made with it goes on as it was, until it ends by itself or the client does another
     /// handshake.
     pub fn with_raw_public_keys(
@@ -173,6 +176,19 @@ impl DtlsCredentials {
         self.certificate = Some(own);
         self.owners.signed = AssertUnwindSafe(Some((checks, Box::new(endpoints))));
         self
+    }
+
+    /// Keeps sessions here, for clients that come back, and not as
+    /// [`max_kept_sessions`](crate::DtlsConfig::max_kept_sessions) says. Servers that a client takes for the
+    /// same one can share a store: give each a clone of an `Arc` in a type of your own. They need the same
+    /// credentials then.
+    ///
+    /// It has nothing of a client that has a [ticket](crate::DtlsConfig::session_tickets).
+    pub fn with_session_store(self, store: impl DtlsSessionStore) -> Self {
+        Self {
+            store: Some(Arc::new(Given::new(store))),
+            ..self
+        }
     }
 
     /// Takes the one server that a device knows, when that is the one that connects.

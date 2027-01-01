@@ -16,8 +16,8 @@ use lwm2m_core::{
 
 use super::{
     session::{
-        HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Proof, SERVER_HANDSHAKE_TIMEOUT, Session,
-        Setup, configure, io_error,
+        ClientOptions, HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Proof,
+        SERVER_HANDSHAKE_TIMEOUT, Session, Setup, configure, io_error,
     },
     sessions::Sessions,
     *,
@@ -33,6 +33,7 @@ mod certificates;
 mod directory;
 mod names;
 mod raw_public_keys;
+mod resumption;
 mod server_name;
 mod with_alert;
 
@@ -80,7 +81,7 @@ fn server_of_both(limits: DtlsConfig, now: Instant) -> Sessions {
 
 /// A client with a raw public key that expects that of the server.
 fn client(proof: Proof) -> Setup {
-    Setup::client(proof, None, None, None)
+    Setup::client(proof, ClientOptions::default())
 }
 
 fn raw(keys: &Keys) -> Setup {
@@ -126,7 +127,7 @@ impl Device {
     }
 
     fn start(from: &str, setup: &Setup, now: Instant) -> Self {
-        Self::of(from, Session::client(setup, now).unwrap())
+        Self::of(from, Session::client(setup, None, now).unwrap())
     }
 
     fn of(from: &str, (session, output): (Session, Output)) -> Self {

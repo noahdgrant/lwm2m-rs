@@ -171,7 +171,7 @@ fn whatever_an_account_has_as_a_name_a_handshake_begins_or_the_account_is_refuse
             account.handshake.server_name = Some(name.clone());
             let asked = AccountConnector::new(&account).map(|connector| {
                 let setup = connector.into_dtls().unwrap().setup(ProtocolVersion::V1_1);
-                let (_, output) = Session::client(&setup, now).unwrap();
+                let (_, output) = Session::client(&setup, None, now).unwrap();
                 name_in(&output.send)
             });
             let expected = name_to_ask_for(&name);
@@ -199,8 +199,14 @@ fn the_library_takes_the_names_that_are_asked_for_and_no_others() {
 #[test]
 fn a_name_that_only_the_library_refuses_is_an_error_and_no_panic() {
     let proof = Proof::PreSharedKey(b"device".to_vec(), key(&KEY));
-    let setup = Setup::client(proof, None, Some("192.0.2.1".into()), None);
-    assert!(Session::client(&setup, Instant::now()).is_err());
+    let setup = Setup::client(
+        proof,
+        ClientOptions {
+            server_name: Some("192.0.2.1".into()),
+            ..ClientOptions::default()
+        },
+    );
+    assert!(Session::client(&setup, None, Instant::now()).is_err());
 }
 
 /// LwM2M 1.0.2, section 7.1.6.
