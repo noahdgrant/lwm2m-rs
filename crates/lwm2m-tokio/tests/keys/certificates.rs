@@ -255,7 +255,7 @@ impl Template {
 
 /// The private key in an ECPrivateKey (RFC 5915), which a OneAsymmetricKey also has, when it is this
 /// long.
-fn scalar(private: &[u8], length: u8) -> Option<&[u8]> {
+pub fn scalar(private: &[u8], length: u8) -> Option<&[u8]> {
     let before = [INTEGER, 1, 1, OCTET_STRING, length];
     let at = (private.windows(5)).position(|part| part == before)? + 5;
     private.get(at..at + usize::from(length))

@@ -53,9 +53,8 @@ impl CertificateChecks {
     /// is [`DtlsError::Authority`] when the certificate is not that of an authority, which says so in
     /// its Basic Constraints, and in its Key Usage if it has one.
     ///
-    /// **An authority has to sign with the hash that goes with its curve:** SHA-256 with P-256, and
-    /// SHA-384 with P-384. Nothing else that it signed is taken, and that is not found out here. For
-    /// P-384 many tools have to be told, as `openssl x509 -req -sha384` is. It is the same for
+    /// An authority has a key of P-256 or P-384, and signs with SHA-256 or SHA-384 (RFC 7925, section
+    /// 4.4.4). Nothing else that it signed is taken, and that is not found out here. It is the same for
     /// authorities that peers show.
     ///
     /// # When an authority may only sign for some names

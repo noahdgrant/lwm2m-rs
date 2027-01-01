@@ -90,17 +90,20 @@ pub fn follow(
             // Its other errors are not for this one.
             result.map_err(|_| webpki::Error::UnknownIssuer)
         };
-        let [p256, p384] = [&P256, &P384].map(|scheme| Counted {
+        let schemes = SCHEMES.each_ref().map(|scheme| Counted {
             scheme,
             signatures: &signatures,
         });
+        let schemes = schemes
+            .each_ref()
+            .map(|it| it as &dyn SignatureVerificationAlgorithm);
         let purpose = match peer {
             Peer::Client => Purpose::client_auth(),
             Peer::Server => Purpose::server_auth(),
         };
         let anchors = [anchor];
         let found = entity.verify_for_usage(
-            &[&p256, &p384],
+            &schemes,
             &anchors,
             &shown,
             UnixTime::since_unix_epoch(now),
@@ -266,7 +269,7 @@ fn reason(error: &webpki::Error) -> PeerRejected {
     }
 }
 
-/// How a certificate can be signed: with the hash that goes with the curve of the authority's key.
+/// How a certificate can be signed: the curve of the authority's key, and the hash.
 #[derive(Debug)]
 struct Scheme {
     public_key: AlgorithmIdentifier,
@@ -274,16 +277,30 @@ struct Scheme {
     hash: HashAlgorithm,
 }
 
-const P256: Scheme = Scheme {
-    public_key: alg_id::ECDSA_P256,
-    signature: alg_id::ECDSA_SHA256,
-    hash: HashAlgorithm::SHA256,
-};
+const fn scheme(
+    public_key: AlgorithmIdentifier,
+    signature: AlgorithmIdentifier,
+    hash: HashAlgorithm,
+) -> Scheme {
+    Scheme {
+        public_key,
+        signature,
+        hash,
+    }
+}
 
-const P384: Scheme = Scheme {
-    public_key: alg_id::ECDSA_P384,
-    signature: alg_id::ECDSA_SHA384,
-    hash: HashAlgorithm::SHA384,
+/// ECDSA with SHA-256 or a stronger hash (RFC 7925, section 4.4.4), whatever the curve is: many tools
+/// sign with SHA-256 unless they are told otherwise. SHA-512 is not offered to a peer.
+static SCHEMES: [Scheme; 4] = {
+    use alg_id::{ECDSA_P256, ECDSA_P384, ECDSA_SHA256, ECDSA_SHA384};
+    const SHA256: HashAlgorithm = HashAlgorithm::SHA256;
+    const SHA384: HashAlgorithm = HashAlgorithm::SHA384;
+    [
+        scheme(ECDSA_P256, ECDSA_SHA256, SHA256),
+        scheme(ECDSA_P384, ECDSA_SHA384, SHA384),
+        scheme(ECDSA_P384, ECDSA_SHA256, SHA256),
+        scheme(ECDSA_P256, ECDSA_SHA384, SHA384),
+    ]
 };
 
 /// The SubjectPublicKeyInfo with this algorithm and point (RFC 5480, section 2).
