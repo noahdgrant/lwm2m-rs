@@ -102,6 +102,9 @@
 )]
 //!   Nothing finds out whether an authority has revoked one, so an application that has to know
 //!   compares with a list of its own, or gives its devices certificates that end soon.
+//! - Name constraints on directory names, such as `O=Factory`, are not in the library that follows
+//!   certificates to an authority, `rustls-webpki`. It refuses every certificate below an authority with
+//!   one. If yours has one, add [these lines](#name-constraints-on-directory-names) to your workspace.
 //! - The protocol is that of the crate `dtls-rs`, with the cryptography of the RustCrypto crates. Nobody
 //!   has audited `dtls-rs`.
 //! - An [`Alert`] of the server ends a handshake of a client of LwM2M 1.1, if it is one of those
@@ -133,6 +136,19 @@
 //! - The pre-shared keys and the private keys that this crate holds are wiped from memory when it is
 //!   done with them, and so is a private key that `dtls-rs` has for a session. Its copies of a
 //!   pre-shared key may not be, and the keys in the Security object are not.
+//!
+//! ## Name constraints on directory names
+//!
+//! An authority may only sign for some names when its certificate says so (RFC 5280, section 4.2.1.10).
+//! Below one with such a constraint on directory names every certificate is refused, also a right one.
+//! These lines in the `Cargo.toml` of your workspace have `rustls-webpki` from
+//! [a fork](https://github.com/noahdgrant/webpki) that compares them. Cargo takes them only from there,
+//! so this crate cannot bring them:
+//!
+//! ```toml
+//! [patch.crates-io]
+//! rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "53d30a4db8c9c88664ed8d2615fc38678127a303" }
+//! ```
 //!
 //! # Limits
 //!

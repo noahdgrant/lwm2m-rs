@@ -108,6 +108,13 @@ The specification asks a server for two cipher suites with CBC, which are weaker
 
 A DTLS alert of the server ends a handshake of a client of LwM2M 1.1, as LwM2M has it. Anyone who can send datagrams from the address of the server can forge one for each handshake, and so keep the client from ever registering, while the server works. With `outlast_alerts` of the connectors the handshake goes on for its 60 seconds, and a forged alert does not end it. Other forged messages can still make it fail, which DTLS 1.2 cannot prevent.
 
-The feature `dtls` is on by default. DTLS is done by [`dtls-rs`](https://github.com/noahdgrant/dtls-rs), which nobody has audited. Certificates are followed to an authority with [`rustls-webpki`](https://crates.io/crates/rustls-webpki), from [a fork](https://github.com/noahdgrant/webpki) that has name constraints on directory names. The crate's documentation says more on security and on limits.
+The feature `dtls` is on by default. DTLS is done by [`dtls-rs`](https://github.com/noahdgrant/dtls-rs), which nobody has audited. The crate's documentation says more on security and on limits.
+
+Certificates are followed to an authority with [`rustls-webpki`](https://crates.io/crates/rustls-webpki). It does not have name constraints on directory names, such as `O=Factory` (RFC 5280, section 4.2.1.10), and refuses every certificate below an authority with one. If yours has one, add these lines to the `Cargo.toml` of your workspace, for [a fork](https://github.com/noahdgrant/webpki) that compares them. Cargo takes them from nowhere else:
+
+```toml
+[patch.crates-io]
+rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "53d30a4db8c9c88664ed8d2615fc38678127a303" }
+```
 
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

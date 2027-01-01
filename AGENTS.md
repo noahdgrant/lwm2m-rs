@@ -1,7 +1,7 @@
 # lwm2m-rs
 
 - **Crates**: the [README](README.md#crates) says what each holds.
-- **Checks**: `scripts/check.sh`, `scripts/interop.sh` for the tests against Leshan (`tests/interop`), `scripts/example.sh` for the microcontroller examples, `scripts/fuzz.sh` for random input to what reads the network (`tests/fuzz`), and `scripts/conformance.sh` for only the tests that `CONFORMANCE.md` and `conformance/` name.
+- **Checks**: `scripts/check.sh`, `scripts/interop.sh` for the tests against Leshan (`tests/interop`), `scripts/example.sh` for the microcontroller examples, `scripts/fuzz.sh` for random input to what reads the network (`tests/fuzz`), `scripts/unpatched.sh` for `lwm2m-tokio` without the `[patch]` of `Cargo.toml`, as its users have it, and `scripts/conformance.sh` for only the tests that `CONFORMANCE.md` and `conformance/` name.
 - **Release**: merging release-please's pull request publishes to crates.io, so only a person merges it, or runs `scripts/publish.sh` without `--dry-run`.
 - **Commits and PRs**: Conventional Commits titles. Every PR needs an issue first, which the PR closes.
 

@@ -64,7 +64,11 @@ impl CertificateChecks {
     /// clients with names such as `urn:dev:ops:32473-1` cannot have an authority with name
     /// constraints. Constraints on URIs refuse each certificate that has one.
     ///
-    /// Those on directory names, such as `O=Factory`, are compared with the subject of each certificate
+    /// Those on directory names, such as `O=Factory`, refuse every certificate below the authority, unless
+    /// your workspace has [these lines](crate#name-constraints-on-directory-names). What follows is with
+    /// them.
+    ///
+    /// Constraints on directory names are then compared with the subject of each certificate
     /// below, and with the directory names in its Subject Alternative Name (section 7.1). Nobody is
     /// known here by such a name, so an authority also needs constraints on DNS names or IP addresses
     /// for one that counts. Without those it can sign for no client, and only for a server whose

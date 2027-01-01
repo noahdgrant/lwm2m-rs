@@ -35,4 +35,5 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The second is a patch of this workspace alone: see the end of Cargo.toml.
 allow-git = ["https://github.com/noahdgrant/dtls-rs", "https://github.com/noahdgrant/webpki"]

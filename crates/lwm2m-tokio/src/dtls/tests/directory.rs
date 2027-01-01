@@ -1,4 +1,5 @@
-//! Authorities that may only sign for some directory names.
+//! Authorities that may only sign for some directory names. This needs the patch at the end of the
+//! workspace's Cargo.toml: `without_patch` has what holds without it.
 
 use PeerRejected::{BadCertificate, CertificateUnknown};
 use dtls::{PeerRejected, PeerVerifier};
@@ -20,34 +21,34 @@ use crate::keys::{
     UTF8_STRING, directory_name, tlv,
 };
 
-const DEVICE_1: (u8, &[u8]) = (DNS_NAME, b"1.factory.example");
+pub(super) const DEVICE_1: (u8, &[u8]) = (DNS_NAME, b"1.factory.example");
 /// DNS names have to be constrained too, as they do not count otherwise.
-const FACTORY: (u8, &[u8]) = (DNS_NAME, b"factory.example");
+pub(super) const FACTORY: (u8, &[u8]) = (DNS_NAME, b"factory.example");
 
 const C: Attribute<'_> = (COUNTRY, PRINTABLE_STRING, b"DE");
-const O: Attribute<'_> = (ORGANIZATION, UTF8_STRING, b"Factory");
-const OTHER_O: Attribute<'_> = (ORGANIZATION, UTF8_STRING, b"Other");
-const CN: Attribute<'_> = (COMMON_NAME, UTF8_STRING, b"device");
+pub(super) const O: Attribute<'_> = (ORGANIZATION, UTF8_STRING, b"Factory");
+pub(super) const OTHER_O: Attribute<'_> = (ORGANIZATION, UTF8_STRING, b"Other");
+pub(super) const CN: Attribute<'_> = (COMMON_NAME, UTF8_STRING, b"device");
 
-fn only(authority: Template, name: &[u8]) -> Template {
+pub(super) fn only(authority: Template, name: &[u8]) -> Template {
     authority.constrained(&[FACTORY, (DIRECTORY_NAME, name)], &[])
 }
 
-fn not(authority: Template, name: &[u8]) -> Template {
+pub(super) fn not(authority: Template, name: &[u8]) -> Template {
     authority.constrained(&[FACTORY], &[(DIRECTORY_NAME, name)])
 }
 
 /// A device with this name.
-fn device(name: &[u8]) -> Template {
+pub(super) fn device(name: &[u8]) -> Template {
     Template::new("", &DEVICE).called(name).names(&[DEVICE_1])
 }
 
-fn says(leaf: &Template, middle: &Template) -> Result<(), PeerRejected> {
+pub(super) fn says(leaf: &Template, middle: &Template) -> Result<(), PeerRejected> {
     server_says(checks(), &chain(leaf, middle)).map(drop)
 }
 
 /// The same when it is the trusted authority that has the constraints.
-fn says_below(root: Template, chain: &[Vec<u8>]) -> Result<(), PeerRejected> {
+pub(super) fn says_below(root: Template, chain: &[Vec<u8>]) -> Result<(), PeerRejected> {
     let root = certificate(root.self_signed(&P384));
     let checks = CertificateChecks::new().with_authority(root).unwrap();
     server_says(checks, chain).map(drop)

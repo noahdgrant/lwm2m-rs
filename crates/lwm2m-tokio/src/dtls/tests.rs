@@ -37,6 +37,7 @@ mod raw_public_keys;
 mod resumption;
 mod server_name;
 mod with_alert;
+mod without_patch;
 
 const KEY: [u8; 16] = [7; 16];
 

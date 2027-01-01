@@ -298,6 +298,7 @@ Where to protect more would break a MUST of LwM2M, the default is what the text 
 - A change for later. A server can give a value that it writes in SenML a time, and that is when it is to change. Our client changes a value at once when the time is 0, or a relative one that has passed. It answers 4.00 to one after now, and to any time since the Unix epoch, also when it has passed, as a device may have no clock to tell.
 - More than one Observe-Composite of a device at a time in our server. One can have as many paths as you like. When its values take more than one block, the device has to send an ETag option with them, as our client does and Leshan's does not. Without it nobody can tell the values from those of a Read-Composite, so your code gets an error in their place.
 - To find out whether a certificate has been revoked, and enrollment of certificates (EST). An application can refuse a client whose certificate has been revoked.
+- Certificates below an authority that may only sign for some directory names, unless your workspace has the two lines below.
 - Another certificate for each name that clients ask a server for. A server has one.
 - DTLS with raw public keys or certificates on a microcontroller.
 - DTLS Connection ID. A client whose address changes needs a new handshake. It does that by itself when the address is its own. One that a NAT gives it, it cannot see, and it finds out when its next Update gets no answer.
@@ -306,7 +307,14 @@ Where to protect more would break a MUST of LwM2M, the default is what the text 
 - A bootstrap at once for a client whose pre-shared key or raw public key the server refuses. Our server says so with a DTLS alert: decrypt_error for a pre-shared key, whether the identity or the key is wrong, 55 seconds after the handshake began, and handshake_failure for a raw public key. The specification has a client try again after both, so it bootstraps only once all attempts have failed. The alerts after which it would bootstrap at once are for certificates, and must not be used with raw public keys. For a wrong pre-shared key Leshan's server says nothing.
 - CoAP over TCP, SMS and non-IP transports, and OSCORE.
 
-DTLS is done by our own crate [`dtls-rs`](https://github.com/noahdgrant/dtls-rs), with the cryptography of the RustCrypto crates. Nobody has audited it, and it is not on crates.io yet. It comes from dimpl, by Martin Algesten and contributors, and most of its code is theirs. Certificates are followed to an authority with [`rustls-webpki`](https://crates.io/crates/rustls-webpki), from [a fork](https://github.com/noahdgrant/webpki) that also has name constraints on directory names.
+DTLS is done by our own crate [`dtls-rs`](https://github.com/noahdgrant/dtls-rs), with the cryptography of the RustCrypto crates. Nobody has audited it, and it is not on crates.io yet. It comes from dimpl, by Martin Algesten and contributors, and most of its code is theirs. Certificates are followed to an authority with [`rustls-webpki`](https://crates.io/crates/rustls-webpki). It does not have name constraints on directory names, such as `O=Factory` (RFC 5280, section 4.2.1.10), and refuses every certificate below an authority with one. If yours has one, add these lines to the `Cargo.toml` of your workspace, for [a fork](https://github.com/noahdgrant/webpki) that compares them. Cargo takes them from nowhere else:
+
+```toml
+[patch.crates-io]
+rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "53d30a4db8c9c88664ed8d2615fc38678127a303" }
+```
+
+The tests of this repository run with these lines, and those of `lwm2m-tokio` also without them.
 
 ## How it is tested
 

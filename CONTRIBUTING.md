@@ -9,6 +9,7 @@ scripts/check.sh
 scripts/interop.sh
 scripts/example.sh
 scripts/fuzz.sh
+scripts/unpatched.sh
 ```
 
 Together they run every check CI does, except the build with the oldest supported Rust and `scripts/publish.sh --dry-run`, which builds the packages for crates.io. The first needs [rustup](https://rustup.rs), which installs the toolchain the repository pins, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The second tests the client and the server against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan), which it downloads. It needs Linux and Java 17 or later, and is skipped without Java. The third builds the examples for microcontrollers, and says how large they are.
@@ -21,6 +22,8 @@ scripts/fuzz.sh data client --minutes 30
 ```
 
 When it finds something it prints the command that does the same again, such as `scripts/fuzz.sh client --seed 583`, which also says all that happened. The seed holds only until [tests/fuzz](tests/fuzz) or its randomness changes, so write a test of what it found beside the code. The targets and what they check are described there.
+
+The fifth tests `lwm2m-tokio` with `rustls-webpki` from crates.io, in a copy of the repository without the patch at the end of `Cargo.toml`. Cargo takes that patch only from the workspace that it builds, so those who depend on the crate do not have it.
 
 The client's notifications have a simulation, `crates/lwm2m-client/tests/simulation.rs`, of one client and of two accounts of one server. `scripts/check.sh` runs 400 random courses of each. After a change to observations, or to how messages are sent, run it with 20,000, and with others than those. Each course is given by its number:
 

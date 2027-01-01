@@ -28,8 +28,8 @@ base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 # In code it is `dtls`. crates.io takes no crate that depends on a Git repository, so this cannot be on
 # main until it is there too.
 dtls-rs = { git = "https://github.com/noahdgrant/dtls-rs", rev = "fcffe0a3cb1a03b0e92e7351256e1172e7616881", default-features = false }
-# Our fork, which has name constraints on directory names. The same goes for it.
-rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "53d30a4db8c9c88664ed8d2615fc38678127a303", default-features = false }
+# It is patched at the end of this file.
+rustls-webpki = { version = "0.103.17", default-features = false }
 coap-lite = { version = "0.13.3", default-features = false }
 serde_core = { version = "1.0.228", default-features = false, features = ["alloc"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["alloc", "float_roundtrip"] }
@@ -46,3 +46,10 @@ all = { level = "warn", priority = -1 }
 inherits = "release"
 overflow-checks = true
 debug-assertions = true
+
+# Name constraints on directory names (RFC 5280, section 4.2.1.10), which the library on crates.io does
+# not have: it refuses every certificate below an authority with one. Cargo ignores this for whoever
+# depends on our crates, so they have that, unless they write these lines too. scripts/unpatched.sh
+# tests what they have.
+[patch.crates-io]
+rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "53d30a4db8c9c88664ed8d2615fc38678127a303" }
