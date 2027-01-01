@@ -231,8 +231,32 @@ impl Object for Many {
     }
 }
 
+/// An Access Control object of the application's own, without which a device can have only one server when
+/// the feature is not there.
 #[cfg(not(feature = "access-control"))]
-type Things = (Security, ServerObject, Device, Slow, Many);
+struct OwnRights;
+
+#[cfg(not(feature = "access-control"))]
+impl Object for OwnRights {
+    fn definition(&self) -> Definition<'_> {
+        Definition::new(2, &[]).multiple()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        Vec::new()
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Err(Error::Internal)
+    }
+
+    fn delete(&mut self, _: u16, _: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+}
+
+#[cfg(not(feature = "access-control"))]
+type Things = (Security, ServerObject, Device, Slow, Many, OwnRights);
 #[cfg(feature = "access-control")]
 type Things = (
     Security,
@@ -312,6 +336,8 @@ impl World {
                 Device::default(),
                 Slow::default(),
                 Many::default(),
+                #[cfg(not(feature = "access-control"))]
+                OwnRights,
                 #[cfg(feature = "access-control")]
                 crate::objects::AccessControl::default(),
                 #[cfg(feature = "access-control")]
@@ -2826,6 +2852,25 @@ fn a_device_without_a_mandatory_object_does_not_start() {
         Err(StartError::NoObject(1))
     );
     assert!(!endpoint.is_active());
+}
+
+/// LwM2M Core 1.1.1, section 8.
+#[test]
+fn a_device_that_can_give_no_rights_has_one_server() {
+    for (servers, can_start) in [(1, true), (2, cfg!(feature = "access-control"))] {
+        let mut world = World::new();
+        for id in 1..=servers {
+            world = world.server(id, Accept, any);
+        }
+        let objects = &mut world.objects;
+        let mut objects = (&mut objects.0, &mut objects.1, &mut objects.2);
+        let started = world.endpoint.start(&mut objects, world.now);
+        let refused = Err(StartError::NeedsAccessControlFeature);
+        assert_eq!(started, if can_start { Ok(()) } else { refused });
+        assert_eq!(world.endpoint.is_active(), can_start);
+    }
+    let why = StartError::NeedsAccessControlFeature.to_string();
+    assert!(why.contains("access-control"), "{why}");
 }
 
 #[test]

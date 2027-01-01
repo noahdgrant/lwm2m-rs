@@ -78,7 +78,7 @@ pub use changes::{Change, Changes};
 #[cfg(feature = "access-control")]
 use crate::access::Refused;
 use crate::{
-    Retry,
+    Retry, access,
     attempts::{Attempts, with_busy},
     bootstrap::{
         session::{Answer, Limits, Session},
@@ -377,6 +377,10 @@ pub enum Inconsistency {
     NoServer,
     /// There are more servers than [`Config::max_servers`].
     TooManyServers,
+    /// There are several servers, the bootstrap server not counted, and the client was built without the
+    /// feature `access-control`, so that it can give them no rights. It can have only one then (LwM2M
+    /// Core 1.1.1, section 8), unless the application has an Access Control object (2) of its own.
+    NeedsAccessControlFeature,
     /// There are accounts of several bootstrap servers.
     BootstrapServers,
     /// This instance of the Security or the Server object has no Short Server ID, has one that
@@ -470,6 +474,14 @@ pub fn servers(objects: &mut dyn Objects) -> Vec<ServerAccount> {
         changes: &changes,
     };
     session::server_accounts(&mut view).unwrap_or_default()
+}
+
+/// See [`access::can_have_several`].
+pub(crate) fn can_have_several(objects: &mut dyn Objects) -> bool {
+    access::can_have_several(&mut View {
+        objects,
+        changes: &Changes::default(),
+    })
 }
 
 /// Deletes the account of the bootstrap server, and returns what changed, for the application to

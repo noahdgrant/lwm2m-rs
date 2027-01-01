@@ -13,8 +13,9 @@ publish = false
 default = ["client"]
 # Without it there is only the network, which shows what the client takes.
 client = ["dep:embassy-futures", "dep:embedded-alloc", "dep:lwm2m-client", "dep:lwm2m-core", "dep:lwm2m-embassy"]
-# The board gets its server from a bootstrap server.
-bootstrap = ["client"]
+# The board gets its servers from a bootstrap server. It can have several only with the feature of
+# lwm2m-client.
+bootstrap = ["client", "lwm2m-client/access-control"]
 # coaps, with a pre-shared key: see the README.
 dtls = ["client", "lwm2m-embassy/dtls"]
 

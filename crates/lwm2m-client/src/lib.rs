@@ -65,9 +65,10 @@
 //! ```
 //!
 //! What each of several servers may do is up to the Access Control object, `objects::AccessControl`,
-//! with the feature `access-control`. Without it each may do everything, but for this: **a device of
-//! LwM2M 1.0 with several servers has to have instances of an Access Control object** (LwM2M 1.0.2,
-//! section 7.3.1.3). While there are none no server may do more than a Discover.
+//! with the feature `access-control`. **Without the feature a device can have only one server**, the
+//! bootstrap server not counted (LwM2M Core 1.1.1, section 8). With it, and no instances of that object,
+//! each may do everything, but for this: **a device of LwM2M 1.0 with several servers has to have
+//! instances of an Access Control object** (LwM2M 1.0.2, section 7.3.1.3). While there are none no server may do more than a Discover.
 //!
 //! It does no I/O and needs only `alloc`, as [`lwm2m_core`] does.
 //! [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) runs it on Tokio, and

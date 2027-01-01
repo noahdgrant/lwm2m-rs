@@ -1851,6 +1851,7 @@ fn a_resource_is_written_where_it_is_and_where_it_is_not() {
     setup.security.accounts.insert(1, account);
     setup.server = Server::new(5, 60);
     setup.server.accounts.get_mut(&0).unwrap().disable_timeout = Some(9);
+    setup.access = Some(AccessControl::default());
     let mut setup = setup.accepted();
     let lifetime = Path::Resource(1, 0, 1);
     let text = DataFormat::Text;
@@ -1903,6 +1904,7 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     let mut setup = Setup::new();
     setup.server = Server::new(5, 60);
     setup.server.accounts.get_mut(&0).unwrap().disable_timeout = Some(9);
+    setup.access = Some(AccessControl::default());
     let mut setup = setup.accepted();
     for format in [
         DataFormat::Tlv,
@@ -2146,7 +2148,9 @@ fn how_much_is_left_by_one_bootstrap_after_another_is_limited() {
             ..Config::default()
         };
         let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
-        let mut setup = Setup::with(config, account).accepted();
+        let mut setup = Setup::with(config, account);
+        setup.access = Some(AccessControl::default());
+        let mut setup = setup.accepted();
         setup.write_server(1, 101);
         if !fits {
             setup.refused_as(Inconsistency::TooLarge);
@@ -2663,7 +2667,9 @@ fn more_servers_than_the_device_can_have_are_refused() {
         ..Config::default()
     };
     let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
-    let mut setup = Setup::with(config, account).accepted();
+    let mut setup = Setup::with(config, account);
+    setup.access = Some(AccessControl::default());
+    let mut setup = setup.accepted();
     for id in 1..=3 {
         setup.write_server(id, i64::from(id));
     }
@@ -4060,6 +4066,7 @@ mod rights {
 /// A device that has an account of the server with the ID 1, at instance 1, and its registered client.
 fn with_client() -> (Setup, crate::Client<Closure>) {
     let mut setup = Setup::new();
+    setup.access = Some(AccessControl::default());
     let account = SecurityAccount::server(1, URI, Credentials::None);
     setup.security.accounts.insert(1, account);
     let of_server = |lifetime| ServerInstance::new(1, lifetime);
@@ -4455,6 +4462,11 @@ fn a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent() {
                 setup.access = None;
             }
             if is_consistent {
+                // Without the feature only an object of the application's own can give rights.
+                if servers > 1 && !has_object && !cfg!(feature = "access-control") {
+                    setup.refused_as(Inconsistency::NeedsAccessControlFeature);
+                    assert_eq!(setup.delete("/0/2"), ResponseType::Deleted);
+                }
                 assert_eq!(setup.finish(), ResponseType::Changed);
                 continue;
             }

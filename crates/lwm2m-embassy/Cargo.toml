@@ -58,7 +58,7 @@ dtls-rs = { workspace = true, features = ["rust-crypto"] }
 embassy-net-driver-channel = "0.4.0"
 embassy-time = { version = "0.5.0", features = ["generic-queue-64", "mock-driver"] }
 embedded-storage-async = "0.4.1"
-lwm2m-client = { workspace = true, features = ["firmware-update"] }
+lwm2m-client = { workspace = true, features = ["access-control", "firmware-update"] }
 lwm2m-server.workspace = true
 # Makes the raw public keys of the tests.
 p256 = { version = "0.14", default-features = false, features = ["alloc", "pkcs8"] }

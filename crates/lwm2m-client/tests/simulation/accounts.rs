@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(feature = "access-control"))]
+use lwm2m_client::{Contents, Definition, Error, Request};
 use lwm2m_client::{
     Object, Objects,
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
@@ -87,6 +89,31 @@ struct Things {
     /// Only in the runs where an account loses a right.
     #[cfg(feature = "access-control")]
     access: Option<lwm2m_client::objects::AccessControl>,
+    /// Without the feature a device can have several servers only with one of its own.
+    #[cfg(not(feature = "access-control"))]
+    access: OwnRights,
+}
+
+#[cfg(not(feature = "access-control"))]
+struct OwnRights;
+
+#[cfg(not(feature = "access-control"))]
+impl Object for OwnRights {
+    fn definition(&self) -> Definition<'_> {
+        Definition::new(2, &[]).multiple()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        Vec::new()
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Err(Error::Internal)
+    }
+
+    fn delete(&mut self, _: u16, _: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 impl Objects for Things {
@@ -98,6 +125,8 @@ impl Objects for Things {
             3 => Some(&mut self.device),
             #[cfg(feature = "access-control")]
             4 => Some(self.access.as_mut()?),
+            #[cfg(not(feature = "access-control"))]
+            4 => Some(&mut self.access),
             _ => None,
         }
     }
@@ -263,6 +292,8 @@ impl World {
             device: Device::default(),
             #[cfg(feature = "access-control")]
             access: None,
+            #[cfg(not(feature = "access-control"))]
+            access: OwnRights,
         };
         let mut fate = Dice(run.wrapping_mul(0x9e37_79b9_7f4a_7c15) + 5);
         fate.next();
