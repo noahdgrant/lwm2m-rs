@@ -5,9 +5,9 @@ use lwm2m_core::registration::ProtocolVersion;
 
 #[cfg(feature = "dtls")]
 use crate::{
-    Certificate, CertificateChecks, CertificateKeyPair, CertificateUsage, DtlsConnection,
-    DtlsConnector, DtlsError, MaxFragmentLength, PreSharedKey, RawKeyPair, RawPublicKey,
-    ServerCertificate, dtls::Stored,
+    Certificate, CertificateChecks, CertificateKeyPair, CertificateUrl, CertificateUsage,
+    DtlsConnection, DtlsConnector, DtlsError, MaxFragmentLength, PreSharedKey, RawKeyPair,
+    RawPublicKey, ServerCertificate, dtls::Stored,
 };
 use crate::{Connection, Connector, Received, UdpConnection, UdpConnector};
 
@@ -219,6 +219,16 @@ impl AccountConnector {
         Self(match self.0 {
             Kind::Udp(connector) => Kind::Udp(connector),
             Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_max_fragment_length(size))),
+        })
+    }
+
+    /// Lets a server get the certificate of the device from this URL: see
+    /// [`DtlsConnector::with_certificate_url`]. Without a certificate it changes nothing.
+    #[cfg(feature = "dtls")]
+    pub fn with_certificate_url(self, url: CertificateUrl) -> Self {
+        Self(match self.0 {
+            Kind::Udp(connector) => Kind::Udp(connector),
+            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_certificate_url(url))),
         })
     }
 

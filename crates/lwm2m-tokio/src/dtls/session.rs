@@ -16,7 +16,7 @@ use dtls::{
 use lwm2m_core::dtls::MaxFragmentLength;
 
 use super::{
-    Certificate, CertificateKeyPair, PreSharedKey, RawKeyPair,
+    Certificate, CertificateKeyPair, CertificateUrl, PreSharedKey, RawKeyPair,
     credentials::{Claim, Identity},
     revoked::Relied,
     trust::{Stored, Verifier},
@@ -169,6 +169,8 @@ pub struct ClientOptions<'a> {
     pub worn_after: Option<u64>,
     /// The most that a record is to carry, which the server is asked for.
     pub max_fragment_length: Option<MaxFragmentLength>,
+    /// Where a server can get its certificate. Without one the library asks no server.
+    pub certificate_url: Option<CertificateUrl>,
     /// Whether the next client can go on with its session.
     pub keeps_session: bool,
 }
@@ -198,6 +200,7 @@ impl Setup {
             server_name,
             worn_after,
             max_fragment_length,
+            certificate_url,
             keeps_session,
         } = options;
         let mut config = configure().keep_session(keeps_session);
@@ -214,6 +217,9 @@ impl Setup {
                 MaxFragmentLength::Bytes2048 => dtls::MaxFragmentLength::Bytes2048,
                 MaxFragmentLength::Bytes4096 => dtls::MaxFragmentLength::Bytes4096,
             });
+        }
+        if let Some(CertificateUrl(url)) = certificate_url {
+            config = config.client_certificate_url(url);
         }
         match proof {
             Proof::PreSharedKey(identity, key) => {

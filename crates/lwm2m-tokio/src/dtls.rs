@@ -14,6 +14,7 @@ mod session;
 mod sessions;
 mod store;
 mod trust;
+mod url;
 
 use std::fmt;
 
@@ -32,6 +33,7 @@ pub use server::{DtlsConfig, DtlsHandle, DtlsPeer, DtlsServer};
 pub use store::{DtlsSession, DtlsSessionStore};
 pub(crate) use trust::Stored;
 pub use trust::{CertificateChecks, ServerCertificate};
+pub use url::CertificateUrl;
 
 use crate::InvalidServer;
 
@@ -111,6 +113,9 @@ pub enum DtlsError {
     /// There are more than 31 certificates of authorities to show: see
     /// [`CertificateKeyPair::with_authorities`].
     TooManyAuthorities,
+    /// There is no URL for the certificate of the client, or one that is not an absolute URL of HTTP or
+    /// HTTPS, or is too long: see [`CertificateUrl`].
+    CertificateUrl,
     /// The hash of a certificate or a public key does not have the length of one.
     Hash,
     /// The name of the server is not a DNS name.
@@ -140,6 +145,9 @@ impl fmt::Display for DtlsError {
                 f,
                 "at most {MAX_AUTHORITIES} certificates of authorities can be shown"
             ),
+            Self::CertificateUrl => {
+                f.write_str("not a URL of HTTP or HTTPS for a certificate, of up to 255 bytes")
+            }
             Self::Hash => f.write_str("not as long as the hash of a certificate or public key"),
             Self::ServerName => f.write_str("the name of the server is not a DNS name"),
             Self::CipherSuites => f.write_str("none of the cipher suites is supported here"),

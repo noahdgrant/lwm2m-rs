@@ -13,8 +13,8 @@ use lwm2m_core::{
 use tokio::time::{Instant, sleep_until};
 
 use super::{
-    CertificateKeyPair, DtlsCredentials, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair,
-    RawPublicKey, RevokedCertificates, ServerCertificate,
+    CertificateKeyPair, CertificateUrl, DtlsCredentials, DtlsError, MAX_IDENTITY, PreSharedKey,
+    RawKeyPair, RawPublicKey, RevokedCertificates, ServerCertificate,
     revoked::{Relied, or_never},
     session::{ClientOptions, MAX_DATAGRAM, Output, Proof, Session, Setup, io_error, refused},
     trust::Stored,
@@ -57,6 +57,7 @@ pub struct DtlsConnector {
     outlasts_alerts: bool,
     worn_after: Option<u64>,
     max_fragment_length: Option<MaxFragmentLength>,
+    certificate_url: Option<CertificateUrl>,
     resumes: bool,
     /// The last session with the server.
     last: LastSession,
@@ -124,6 +125,7 @@ impl DtlsConnector {
             outlasts_alerts: false,
             worn_after: None,
             max_fragment_length: None,
+            certificate_url: None,
             resumes: true,
             last: LastSession::default(),
         }
@@ -256,6 +258,24 @@ impl DtlsConnector {
         }
     }
 
+    /// Lets the server get the certificate of the client from this URL, so that the client need not send
+    /// it (client_certificate_url, RFC 6066, section 5, and RFC 7925, section 4.4.5). It is for a server
+    /// that has room for that. One that does not take a URL, as our own, gets the certificate as without
+    /// this. With a pre-shared key or raw public keys it changes nothing.
+    ///
+    /// The client still needs its certificate and the private key, and proves that it has that. **Anyone
+    /// on the way can read the URL**, as they can the certificate.
+    ///
+    /// A server that could not get the certificate ends the handshake with the alert 111, and with 114
+    /// when it has another hash (LwM2M Transport 1.1, section 5.2.9). The next connection tries the same
+    /// again: for one with the certificate itself, connect with a connector without this.
+    pub fn with_certificate_url(self, url: CertificateUrl) -> Self {
+        Self {
+            certificate_url: Some(url),
+            ..self
+        }
+    }
+
     /// What its sessions are made with, for a client of this version.
     pub(super) fn setup(&self, version: ProtocolVersion) -> Setup {
         let proof = match self.proof.clone() {
@@ -267,6 +287,7 @@ impl DtlsConnector {
             server_name: self.server_name.clone(),
             worn_after: self.worn_after,
             max_fragment_length: self.max_fragment_length,
+            certificate_url: self.certificate_url.clone(),
             keeps_session: self.resumes,
         };
         Setup::client(proof, options)
@@ -295,6 +316,7 @@ impl DtlsConnector {
             && self.suites == other.suites
             && self.server_name == other.server_name
             && self.max_fragment_length == other.max_fragment_length
+            && self.certificate_url == other.certificate_url
     }
 
     /// The list of what was revoked, if it goes by certificates.

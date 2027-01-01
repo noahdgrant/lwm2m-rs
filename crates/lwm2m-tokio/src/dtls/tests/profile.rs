@@ -1,6 +1,9 @@
 //! What RFC 7925, the profile of DTLS for small devices, asks of each message.
 
-use lwm2m_core::bootstrap::{CertificateUsage, Matching};
+use lwm2m_core::{
+    bootstrap::{CertificateUsage, Matching},
+    registration::ProtocolVersion,
+};
 
 use super::{
     certificates::{own, servers},
@@ -10,6 +13,7 @@ use super::{
 use crate::keys::Template;
 
 /// Numbers of extensions (RFC 6066, section 1.1; RFC 6520, section 2; RFC 7366, section 2).
+const CLIENT_CERTIFICATE_URL: u8 = 2;
 const TRUSTED_CA_KEYS: usize = 3;
 const TRUNCATED_HMAC: usize = 4;
 const HEARTBEAT: usize = 15;
@@ -121,6 +125,116 @@ fn each_kind_of_credentials_has_the_cipher_suite_of_the_profile() {
         let mut device = Device::start(HERE, &Setup::client(proof, options), now);
         connect(&mut server_of_all(now), &mut device, now);
     }
+}
+
+/// The datagrams of a server, whose ServerHello also has this extension.
+fn with_extension(datagrams: &[Vec<u8>], extension: u8) -> Vec<Vec<u8>> {
+    const SERVER_HELLO: u8 = 2;
+    let add = |bytes: &mut [u8], more: u8| {
+        let last = bytes.len() - 1;
+        let number = u16::from_be_bytes([bytes[last - 1], bytes[last]]) + u16::from(more);
+        bytes[last - 1..].copy_from_slice(&number.to_be_bytes());
+    };
+    let of = |datagram: &Vec<u8>| {
+        if datagram[0] != HANDSHAKE || datagram[13] != SERVER_HELLO {
+            return datagram.clone();
+        }
+        let end = 13 + usize::from(u16::from_be_bytes([datagram[11], datagram[12]]));
+        let mut hello = datagram[..end].to_vec();
+        // The length of the record, and those of the message and of its only fragment.
+        for at in [13, 13 + 4, 13 + 12] {
+            add(&mut hello[..at], 4);
+        }
+        // After the version, the random, the session ID, the cipher suite and the compression.
+        let session = 13 + 12 + 2 + 32;
+        let extensions = session + 1 + usize::from(hello[session]) + 2 + 1;
+        add(&mut hello[..extensions + 2], 4);
+        hello.extend([0, extension, 0, 0]);
+        [&hello, &datagram[end..]].concat()
+    };
+    datagrams.iter().map(of).collect()
+}
+
+/// RFC 7925, section 4.4.5, and RFC 6066, section 5.
+#[test]
+fn a_client_sends_the_url_of_its_certificate_to_a_server_that_takes_it() {
+    const CERTIFICATE: u8 = 11;
+    const CERTIFICATE_URL: u8 = 21;
+    const URL: &str = "http://example.com/device";
+    let now = Instant::now();
+    let connector = |url: Option<CertificateUrl>| {
+        let expected = servers().certificate().clone();
+        let own = own("my device", &DEVICE);
+        let connector = DtlsConnector::with_certificate("localhost:5684", own, expected).unwrap();
+        match url {
+            Some(url) => connector.with_certificate_url(url),
+            None => connector,
+        }
+    };
+    let start = |url| {
+        let setup = connector(url).setup(ProtocolVersion::V1_1);
+        Device::start(HERE, &setup, now)
+    };
+    let asks = |device: &Device| {
+        let extensions = extensions(&device.sent[0]);
+        extensions.contains_key(&usize::from(CLIENT_CERTIFICATE_URL))
+    };
+    let url = || CertificateUrl::for_each(&[(URL, [7; 20])]).unwrap();
+    assert!(!asks(&start(None)));
+    assert!(!connector(Some(url())).is_same(&connector(None)));
+
+    // Our server does not take one, and gets the certificate.
+    let mut device = start(Some(url()));
+    assert!(asks(&device));
+    let peer = connect(&mut server_of_all(now), &mut device, now);
+    let own = own("my device", &DEVICE);
+    assert_eq!(
+        peer.identity(),
+        DtlsIdentity::Certificate(own.certificate())
+    );
+
+    for (url, kind) in [
+        (url(), 0),
+        (CertificateUrl::for_all(URL, [7; 20]).unwrap(), 1),
+    ] {
+        let (mut server, mut device) = (server_of_all(now), start(Some(url)));
+        for _ in 0..2 {
+            for datagram in device.take_sent() {
+                server.receive(device.address, &datagram, now);
+            }
+            let sent: Vec<_> = (take_sent(&mut server).into_iter())
+                .map(|(_, datagram)| datagram)
+                .collect();
+            for datagram in with_extension(&sent, CLIENT_CERTIFICATE_URL) {
+                device.receive(&datagram, now);
+            }
+        }
+        let flight = device.take_sent().concat();
+        let plain = records(&flight).filter(|it| it.epoch == 0 && it.content_type == HANDSHAKE);
+        let plain: Vec<_> = plain.map(|it| it.fragment).collect();
+        assert!(plain.iter().all(|message| message[0] != CERTIFICATE));
+        let message = plain.iter().find(|it| it[0] == CERTIFICATE_URL).unwrap();
+        // The kind, and the lengths of the list and of the URL. Before the hash is a 1.
+        let length = u8::try_from(URL.len()).unwrap();
+        let before = [kind, 0, 2 + length + 1 + 20, 0, length];
+        let expected = [&before[..], URL.as_bytes(), &[1], &[7; 20]].concat();
+        assert_eq!(message[12..], expected);
+    }
+}
+
+#[test]
+fn what_is_no_url_for_a_certificate_is_refused() {
+    let long = format!("http://example.com/{}", "a".repeat(240));
+    for url in ["", "example.com", "ftp://example.com", "http://me@a", &long] {
+        let each = CertificateUrl::for_each(&[("http://example.com", [1; 20]), (url, [2; 20])]);
+        assert_eq!(each, Err(DtlsError::CertificateUrl), "{url}");
+        let all = CertificateUrl::for_all(url, [1; 20]);
+        assert_eq!(all, Err(DtlsError::CertificateUrl), "{url}");
+    }
+    assert_eq!(
+        CertificateUrl::for_each(&[]),
+        Err(DtlsError::CertificateUrl)
+    );
 }
 
 /// RFC 7925, section 9.

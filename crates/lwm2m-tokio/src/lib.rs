@@ -211,10 +211,10 @@ pub use bootstrap_server::{BootstrapHandle, BootstrapServer, BootstrapStartError
 pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
 #[cfg(feature = "dtls")]
 pub use dtls::{
-    Certificate, CertificateChecks, CertificateKeyPair, DtlsConfig, DtlsConnection, DtlsConnector,
-    DtlsCredentials, DtlsDevice, DtlsError, DtlsHandle, DtlsIdentity, DtlsListener, DtlsPeer,
-    DtlsServer, DtlsSession, DtlsSessionStore, EndpointIsIdentity, PreSharedKey, RawKeyPair,
-    RawPublicKey, RevokedCertificate, RevokedCertificates, ServerCertificate,
+    Certificate, CertificateChecks, CertificateKeyPair, CertificateUrl, DtlsConfig, DtlsConnection,
+    DtlsConnector, DtlsCredentials, DtlsDevice, DtlsError, DtlsHandle, DtlsIdentity, DtlsListener,
+    DtlsPeer, DtlsServer, DtlsSession, DtlsSessionStore, EndpointIsIdentity, PreSharedKey,
+    RawKeyPair, RawPublicKey, RevokedCertificate, RevokedCertificates, ServerCertificate,
 };
 pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 #[cfg(feature = "dtls")]
