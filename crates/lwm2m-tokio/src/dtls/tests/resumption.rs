@@ -445,6 +445,33 @@ fn a_server_forgets_a_session_after_a_day_though_nobody_asks_for_it() {
     assert!(own.sessions.lock().unwrap().is_empty());
 }
 
+/// LwM2M Transport 1.1, section 5.2.1. The server ends a session that it hears nothing in after 25 hours by
+/// default, when the session is too old to go on with. With an idle time that is over before, the client
+/// still can.
+#[test]
+fn a_session_that_ended_as_nothing_came_goes_on_when_its_day_is_not_over() {
+    let start = Instant::now();
+    let setup = keeping(&Proof::PreSharedKey(b"device".into(), key(&KEY)));
+    let by_default = DtlsConfig::default().idle_timeout;
+    for (idle_timeout, is_resumed) in [(DAY / 2, true), (by_default, false)] {
+        let limits = DtlsConfig {
+            idle_timeout,
+            ..DtlsConfig::default()
+        };
+        let mut server = Sessions::new(limits, pre_shared_keys(), start);
+        let mut device = Device::start(HERE, &setup, start);
+        let peer = connect(&mut server, &mut device, start);
+        let end = start + idle_timeout;
+        pass(&mut server, end - Duration::from_millis(1));
+        assert!(server.current(&peer).is_some());
+        pass(&mut server, end);
+        assert!(server.current(&peer).is_none());
+        let mut next = again(HERE, &setup, &device, end);
+        connect(&mut server, &mut next, end);
+        assert_eq!(next.session.is_resumed(), is_resumed, "{idle_timeout:?}");
+    }
+}
+
 /// Each session goes at its own time, and one that is made when the store is empty again does too.
 #[test]
 fn a_server_forgets_one_session_after_the_other() {

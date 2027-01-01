@@ -96,7 +96,7 @@ A host with several servers may have to be told which one is meant (Server Name 
 
 A device in Queue Mode, with `queue_mode` in its registration, sleeps between its messages, and the server keeps the requests to it meanwhile. `client.may_sleep()` waits until the device may sleep, and says until when.
 
-A client with little memory asks for small records, with `with_max_fragment_length` of the connectors. Our servers then send smaller blocks by themselves, and the client has to have them in its configuration too.
+A client with little memory asks for small records, with `with_max_fragment_length` of the connectors. Our servers then send shorter messages by themselves, and the client has to have the limit in its configuration too, with `limit_messages`.
 
 When the device gets another IP address the client registers again, over DTLS after a new handshake. That goes on with the last session, if the server still has it, so it needs no public keys and fewer messages. A server keeps 10,000 sessions for that, in memory and for 24 hours at most: `max_kept_sessions` of `DtlsConfig` changes that, `session_tickets` has the clients keep them, and `DtlsCredentials::with_session_store` is for a store of your own. `without_resumption` of the connectors has a client do a full handshake each time, which has forward secrecy where the cipher suite has.
 
@@ -116,5 +116,7 @@ Certificates are followed to an authority with [`rustls-webpki`](https://crates.
 [patch.crates-io]
 rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "53d30a4db8c9c88664ed8d2615fc38678127a303" }
 ```
+
+This replaces `rustls-webpki` for everything in your workspace, `rustls` included if you have it. It also stays at that commit: **later fixes of `rustls-webpki` on crates.io do not get to you** until you change the lines or take them out.
 
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

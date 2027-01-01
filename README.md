@@ -314,6 +314,8 @@ DTLS is done by our own crate [`dtls-rs`](https://github.com/noahdgrant/dtls-rs)
 rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "53d30a4db8c9c88664ed8d2615fc38678127a303" }
 ```
 
+This replaces `rustls-webpki` for everything in your workspace, `rustls` included if you have it. It also stays at that commit: **later fixes of `rustls-webpki` on crates.io do not get to you** until you change the lines or take them out.
+
 The tests of this repository run with these lines, and those of `lwm2m-tokio` also without them.
 
 ## How it is tested

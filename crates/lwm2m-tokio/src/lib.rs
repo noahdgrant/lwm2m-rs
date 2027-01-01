@@ -150,6 +150,10 @@
 //! rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "53d30a4db8c9c88664ed8d2615fc38678127a303" }
 //! ```
 //!
+//! They replace `rustls-webpki` for everything in your workspace, `rustls` included if you have it. It also
+//! stays at that commit: **later fixes of `rustls-webpki` on crates.io do not get to you** until you change
+//! the lines or take them out.
+//!
 //! # Limits
 //!
 //! - A driver never waits for the application. Events go to each receiver of a
