@@ -213,6 +213,24 @@ impl Request {
         self.timeout
     }
 
+    /// Each Package URI of the Firmware Update object that it writes (`/5/0/1`).
+    fn package_uris(&self) -> impl Iterator<Item = &str> {
+        let nodes = match &self.operation {
+            Operation::Write(_, nodes)
+            | Operation::Update(_, nodes)
+            | Operation::Create(_, nodes)
+            | Operation::CreateUnnumbered(_, nodes)
+            | Operation::WriteComposite(nodes) => &nodes[..],
+            _ => &[],
+        };
+        nodes
+            .iter()
+            .filter_map(|node| match (node.path, &node.value) {
+                (Path::Resource(5, _, 1), Value::String(uri)) => Some(uri.as_str()),
+                _ => None,
+            })
+    }
+
     /// The message, without a token, and how to read its answer.
     pub(crate) fn encode<A>(
         &self,
@@ -221,6 +239,11 @@ impl Request {
         let path = self.operation.path();
         if !path.is_valid() {
             return Err(RequestError::Path(path));
+        }
+        if let Some(protocols) = registration.protocols
+            && !self.package_uris().all(|uri| protocols.allow(uri))
+        {
+            return Err(RequestError::Protocol);
         }
         let root = registration.objects.alternate_path();
         let message = |method, path| message(method, root, path);
@@ -586,6 +609,11 @@ pub enum RequestError {
     Arguments,
     /// The attributes cannot be written.
     Attributes(AttributeError),
+    /// It writes a Package URI (`/5/0/1`) with a protocol that the device does not have, as its answer to
+    /// a Read or an Observe of `/5/0/8`, or of what is above it, has said since it registered. A server
+    /// must not send it that (LwM2M Core 1.1.1, appendix E.6). Until the device has said it, nothing is
+    /// known.
+    Protocol,
     /// The message cannot be sent.
     NotSent(SendError),
     /// There was no answer in time. The device may have acted on the request, or may still. It may also
@@ -673,6 +701,9 @@ impl fmt::Display for RequestError {
             Self::Encode(error) => error.fmt(f),
             Self::Arguments => f.write_str("the arguments are malformed"),
             Self::Attributes(error) => error.fmt(f),
+            Self::Protocol => {
+                f.write_str("the device cannot fetch a package with the protocol of this URI")
+            }
             Self::NotSent(error) => error.fmt(f),
             Self::Asleep => f.write_str("the device slept, and the request was not sent"),
             Self::TimedOut => f.write_str("the device did not answer in time"),

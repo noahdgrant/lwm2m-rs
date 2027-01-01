@@ -102,6 +102,29 @@ fn is_rejected(received: &[Received]) -> bool {
     matches!(received, [Received::Rejected(_)])
 }
 
+/// LwM2M Core 1.1.1, appendix E.6.
+#[test]
+fn a_notification_says_which_protocols_the_device_has_for_a_package() {
+    let protocols = |sequence, number: u16| {
+        let text = format!(r#"[{{"n":"/5/0/8/0","v":{number}}}]"#);
+        let mut packet = content(110, text);
+        observe::set_sequence(&mut packet, sequence);
+        packet
+    };
+    let (mut server, mut device, id) = registered(Config::default());
+    let support = Path::Resource(5, 0, 8);
+    server.observe(&id, &support.into(), START).unwrap();
+    let request = device.asked(&mut server, START);
+    device.respond(&mut server, &request, protocols(1, 0), START);
+    let uri = Path::Resource(5, 0, 1);
+    let value = Value::String("https://a/b".into());
+    let write = Request::write(uri, [Node::new(uri, value)]);
+    let refused = server.send(&id, &write, START);
+    assert_eq!(refused, Err(RequestError::Protocol));
+    notify(&mut server, &mut device, &request, protocols(2, 3), START);
+    assert!(server.send(&id, &write, START).is_ok());
+}
+
 #[test]
 fn a_device_is_observed_until_the_application_stops() {
     let (mut server, mut device, id, observation, request) = observed();

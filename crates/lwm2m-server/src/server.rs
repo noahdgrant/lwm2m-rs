@@ -24,13 +24,13 @@ use lwm2m_core::{
 };
 
 use crate::{
-    Access, Answer, ObservationEnd, ObservationId, Observe, Refusal, Registration, RegistrationId,
-    Request, RequestError, RequestId,
+    Access, Answer, Content, ObservationEnd, ObservationId, Observe, Refusal, Registration,
+    RegistrationId, Request, RequestError, RequestId,
     observation::{Observation, Observations},
     pending::{Pending, Requests, Stage},
     probed::{FindIdentity, FindMaxMessage, Probed, with_max_message},
-    registry::Registry,
-    request::succeeded,
+    registry::{Protocols, Registry},
+    request::{Expected, succeeded},
     well_known_type,
 };
 
@@ -1162,6 +1162,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let result = observation
             .expected
             .read(notification, now, options, &self.model);
+        if let Some(protocols) = protocols(observation.expected, &result) {
+            let device = observation.device;
+            self.registry.set_protocols(&device, protocols);
+        }
         let reason = if let Err(RequestError::Refused {
             code,
             diagnostic,
@@ -1244,6 +1248,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let goes_on = succeeded(&response) && observe::sequence(&response).is_some();
             let options = self.config.decode_options(registration);
             let result = (pending.expected).read(response, now, options, &self.model);
+            if let Some(protocols) = protocols(pending.expected, &result) {
+                let device = pending.device;
+                self.registry.set_protocols(&device, protocols);
+            }
             if observes {
                 self.handle_observed(address, ObservationId(id), goes_on, result);
             } else {
@@ -1476,6 +1484,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             parameters,
             objects,
             left_out,
+            protocols: None,
         });
         self.attach(from, id);
         let left = replaced.as_ref().map(|replaced| replaced.address.clone());
@@ -1962,6 +1971,21 @@ fn not_observed<A>(id: ObservationId, again: bool, error: RequestError) -> Event
 }
 
 /// Whether this is a method that something here has.
+/// What an answer says of how the device can fetch a firmware package, if it is to a request for all of
+/// that.
+fn protocols(expected: Expected, answer: &Result<Answer, RequestError>) -> Option<Protocols> {
+    match (expected, answer) {
+        (
+            Expected::Nodes(path, _),
+            Ok(Answer {
+                content: Content::Nodes(nodes),
+                ..
+            }),
+        ) => Protocols::of(path, nodes),
+        _ => None,
+    }
+}
+
 fn is_known(method: MessageClass) -> bool {
     matches!(
         method,

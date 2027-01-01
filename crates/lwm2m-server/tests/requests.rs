@@ -1744,3 +1744,69 @@ fn past_the_limit_the_device_goes_that_would_be_forgotten_first() {
     assert!(!sent(&mut server, 103, 1));
     assert!(sent(&mut server, 102, 1));
 }
+
+/// LwM2M Core 1.1.1, appendix E.6.
+#[test]
+fn a_package_uri_has_no_protocol_that_the_device_is_known_not_to_have() {
+    const URI: Path = Path::Resource(5, 0, 1);
+    const SUPPORT: &str = "/5/0/8";
+    let (mut server, mut device, id) = registered(Config::default());
+    let write = |uri: &str| Request::write(URI, [text(URI, uri)]);
+    let is_sent = |server: &mut TestServer, device: &mut Device, request: &Request| {
+        let now = START;
+        let id = server.by_endpoint("dev").unwrap().id;
+        match server.send(&id, request, now) {
+            Ok(_) => {
+                let asked = device.asked(server, now);
+                device.respond(server, &asked, response(ResponseType::Changed), now);
+                events(server);
+                true
+            }
+            Err(error) => {
+                assert_eq!(error, RequestError::Protocol);
+                assert_eq!(server.poll_transmit(now), None);
+                false
+            }
+        }
+    };
+    // It has not said anything, or only of one.
+    assert!(is_sent(&mut server, &mut device, &write("https://a/b")));
+    for (read, answer, https, coap, other) in [
+        ("/5/0/8/0", r#"[{"n":"/5/0/8/0","v":0}]"#, true, true, true),
+        (SUPPORT, r#"[{"n":"/5/0/8/0","v":0}]"#, false, true, false),
+        (
+            "/5/0",
+            r#"[{"n":"/5/0/8/0","v":2},{"n":"/5/0/8/1","v":3}]"#,
+            true,
+            false,
+            false,
+        ),
+        // One that is not known is ignored, but is there.
+        (SUPPORT, r#"[{"n":"/5/0/8/0","v":9}]"#, false, false, true),
+        (SUPPORT, "[]", false, true, false),
+    ] {
+        let read = Request::read(read.parse().unwrap());
+        server.send(&id, &read, START).unwrap();
+        let asked = device.asked(&mut server, START);
+        device.respond(&mut server, &asked, content(110, answer), START);
+        events(&mut server);
+        for (uri, expected) in [
+            ("HTTPS://a/b", https),
+            ("coap://a/b", coap),
+            ("ftp://a/b", other),
+            // The device is to say what is wrong with it, or to forget what it has.
+            ("nonsense", true),
+            ("", true),
+        ] {
+            let sent = is_sent(&mut server, &mut device, &write(uri));
+            assert_eq!(sent, expected, "{answer} {uri}");
+            let composite = Request::write_composite([text(URI, uri)]);
+            let sent = is_sent(&mut server, &mut device, &composite);
+            assert_eq!(sent, expected, "{answer} {uri}");
+        }
+    }
+    // It may have another firmware now.
+    device.register(&mut server, V1_1, OBJECTS);
+    events(&mut server);
+    assert!(is_sent(&mut server, &mut device, &write("https://a/b")));
+}

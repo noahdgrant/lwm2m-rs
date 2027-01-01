@@ -6,7 +6,9 @@ use alloc::{
 use core::{fmt, str::FromStr, time::Duration};
 
 use lwm2m_core::{
+    data::{Node, Value},
     links::{ObjectId, ObjectLinks},
+    path::Path,
     random::Random,
     registration::Register,
 };
@@ -106,6 +108,56 @@ pub struct Registration<A> {
     /// When a device in Queue Mode goes to sleep if it is not heard before. `None` when it sleeps,
     /// or is not in Queue Mode: [`is_asleep`](Self::is_asleep) says which.
     pub awake_until: Option<Duration>,
+    /// What the device has said since it registered that it can fetch a firmware package with.
+    pub(crate) protocols: Option<Protocols>,
+}
+
+/// The Firmware Update Protocol Support of a device (`/5/0/8`), a bit for each (LwM2M Core 1.1.1, table
+/// E.6-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Protocols(u8);
+
+impl Protocols {
+    /// The resource.
+    pub const PATH: Path = Path::Resource(5, 0, 8);
+
+    /// The scheme of each, by its number.
+    const SCHEMES: [&str; 6] = ["coap", "coaps", "http", "https", "coap+tcp", "coaps+tcp"];
+
+    /// For a number that is not one of those.
+    const OTHER: u8 = 1 << 7;
+
+    /// Those in the answer to a request for this path, if it is for the whole resource, and has it.
+    pub fn of(path: Path, nodes: &[Node]) -> Option<Self> {
+        // With no instances it is what is there by default.
+        const NONE: u8 = 1;
+
+        if path == Path::Root || !path.contains(&Self::PATH) {
+            return None;
+        }
+        let bits = (nodes.iter())
+            .filter(|node| Self::PATH.contains(&node.path))
+            .map(|node| match node.value {
+                Value::Empty => Some(NONE),
+                Value::Integer(number @ 0..=5) => Some(1 << number),
+                Value::Integer(_) => Some(Self::OTHER),
+                _ => None,
+            });
+        let all = bits.reduce(|all, bit| Some(all? | bit?));
+        let all = all.unwrap_or((path == Self::PATH).then_some(NONE));
+        all.map(Self)
+    }
+
+    /// Whether the device may fetch this. Only one of a protocol that it is known not to have is not.
+    pub fn allow(self, uri: &str) -> bool {
+        let Some((scheme, _)) = uri.split_once(':') else {
+            return true;
+        };
+        let known = Self::SCHEMES
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(scheme));
+        self.0 & known.map_or(Self::OTHER, |number| 1 << number) != 0
+    }
 }
 
 impl<A> Registration<A> {
@@ -177,6 +229,12 @@ impl<A> Registry<A> {
             self.awake.remove(&(at, *id));
         }
         Some(registration)
+    }
+
+    pub fn set_protocols(&mut self, id: &RegistrationId, protocols: Protocols) {
+        if let Some(registration) = self.by_id.get_mut(id) {
+            registration.protocols = Some(protocols);
+        }
     }
 
     pub fn set_awake_until(&mut self, id: &RegistrationId, until: Option<Duration>) {
