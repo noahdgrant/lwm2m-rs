@@ -297,25 +297,37 @@ impl Front {
                             .entry(from)
                             .or_insert_with(|| Dtls::new_12_psk(Arc::clone(&config), at_now()));
                         let _ = session.handle_timeout(at_now());
-                        if session.handle_packet(&datagram).is_err() {
+                        let has_failed = session.handle_packet(&datagram).is_err();
+                        // What it gives before the next datagram, or the alert that says why it failed.
+                        let (mut datagrams, mut received) = (Vec::new(), Vec::new());
+                        self.poll(from, session, &mut datagrams, &mut received);
+                        if has_failed {
                             sessions.remove(&from);
-                        } else {
-                            // What it gives before the next datagram.
-                            let (mut datagrams, mut received) = (Vec::new(), Vec::new());
-                            self.poll(from, session, &mut datagrams, &mut received);
-                            for (to, datagram) in datagrams {
-                                for (to, datagram) in self.to_device.pass(to, &datagram) {
-                                    socket.send_to(&datagram, to).await.unwrap();
-                                }
+                        }
+                        for (to, datagram) in datagrams {
+                            for (to, datagram) in self.to_device.pass(to, &datagram) {
+                                socket.send_to(&datagram, to).await.unwrap();
                             }
-                            for (from, datagram) in received {
-                                machine.receive(from, &datagram);
-                            }
+                        }
+                        for (from, datagram) in received {
+                            machine.receive(from, &datagram);
                         }
                     }
                 }
                 Either3::Second(()) => {
-                    sessions.retain(|_, session| session.handle_timeout(at_now()).is_ok());
+                    let mut datagrams = Vec::new();
+                    sessions.retain(|peer, session| {
+                        let goes_on = session.handle_timeout(at_now()).is_ok();
+                        if !goes_on {
+                            self.poll(*peer, session, &mut datagrams, &mut Vec::new());
+                        }
+                        goes_on
+                    });
+                    for (to, datagram) in datagrams {
+                        for (to, datagram) in self.to_device.pass(to, &datagram) {
+                            socket.send_to(&datagram, to).await.unwrap();
+                        }
+                    }
                 }
                 Either3::Third(Order::Forget) => sessions.clear(),
                 Either3::Third(Order::Close) => {

@@ -3,6 +3,7 @@
 use std::fmt;
 
 use dtls::crypto::{Buf, SignatureAlgorithm, rust_crypto::default_provider};
+use x509_cert::{der::Decode, spki::SubjectPublicKeyInfoRef};
 use zeroize::Zeroizing;
 
 use super::DtlsError;
@@ -30,6 +31,12 @@ impl RawPublicKey {
     pub fn as_der(&self) -> &[u8] {
         &self.0
     }
+
+    /// Whether its point is uncompressed (RFC 5480, section 2.2).
+    fn is_uncompressed(&self) -> bool {
+        SubjectPublicKeyInfoRef::from_der(&self.0)
+            .is_ok_and(|key| key.subject_public_key.raw_bytes().first() == Some(&4))
+    }
 }
 
 impl fmt::Debug for RawPublicKey {
@@ -54,11 +61,15 @@ impl RawKeyPair {
     /// which is what the example in LwM2M Core 1.1, table F.-4 has.
     ///
     /// It is [`DtlsError::PrivateKey`] when it is neither, and [`DtlsError::KeyPair`] when it is
-    /// the private key of another public key.
+    /// the private key of another public key. With a compressed point in the public key it is
+    /// [`DtlsError::CompressedKey`].
     pub fn new(
         public_key: RawPublicKey,
         private_key: impl Into<Vec<u8>>,
     ) -> Result<Self, DtlsError> {
+        if !public_key.is_uncompressed() {
+            return Err(DtlsError::CompressedKey);
+        }
         let private_key = Zeroizing::new(private_key.into());
         let mut key = (default_provider().key_provider)
             .load_private_key(&private_key)

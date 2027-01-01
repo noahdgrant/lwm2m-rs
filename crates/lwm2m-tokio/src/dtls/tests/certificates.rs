@@ -13,7 +13,7 @@ use super::{
     raw_public_keys::{HERE, alert, careless, flight, never_connects},
     *,
 };
-use crate::keys::Template;
+use crate::keys::{SIGNS, SIGNS_CERTIFICATES, Template};
 
 /// What an alert says of a certificate that is not accepted (RFC 5246, section 7.2.2).
 const BAD_CERTIFICATE: u8 = 42;
@@ -319,6 +319,22 @@ fn a_private_key_goes_with_its_certificate() {
         let result = CertificateKeyPair::new(certificate.clone(), private);
         assert_eq!(result.unwrap_err(), expected);
     }
+}
+
+#[test]
+fn a_certificate_is_only_shown_when_its_key_can_sign_a_handshake() {
+    let result = |template: Template| {
+        let certificate = certificate(template.self_signed(&DEVICE));
+        CertificateKeyPair::new(certificate, DEVICE.private()).map(drop)
+    };
+    let template = || Template::new("my device", &DEVICE);
+    assert_eq!(result(template().usage(SIGNS)), Ok(()));
+    assert_eq!(
+        result(template().usage(SIGNS_CERTIFICATES)),
+        Err(DtlsError::KeyUsage)
+    );
+    let compressed = template().with_public_key(DEVICE.compressed());
+    assert_eq!(result(compressed), Err(DtlsError::CompressedKey));
 }
 
 #[test]

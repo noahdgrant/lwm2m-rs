@@ -339,15 +339,15 @@ async fn registers_only_under_its_name(name: &str, connector: MakeConnector) {
     assert_eq!(names, ["other"]);
 }
 
-#[tokio::test]
+/// On a clock that is paused, as the server waits for a right Finished until its time is over.
+#[tokio::test(start_paused = true)]
 async fn a_client_with_a_wrong_key_or_an_unknown_identity_is_told_the_same() {
     let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
     let (server, _events, address) = serve(transport).await;
     for identity in ["device", "stranger"] {
         let key = PreSharedKey::new([8; 16]).unwrap();
         let connector = DtlsConnector::new(&address.to_string(), identity, key).unwrap();
-        let error = timeout(SOON, connector.connect(ProtocolVersion::V1_1)).await;
-        let error = error.unwrap().unwrap_err();
+        let error = connector.connect(ProtocolVersion::V1_1).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
         assert_eq!(Alert::of(&error), Some(Alert(51)));
     }

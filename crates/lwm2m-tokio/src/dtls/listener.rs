@@ -40,7 +40,7 @@ const MOST_OF_NETWORK: usize = 5;
 /// reaches the port can begin one, so there are limits to what that costs the device:
 ///
 /// - **Memory**: nothing is kept for an address until it has sent back a cookie that was sent there
-///   (RFC 6347, section 4.2.1). After that there are 4 handshakes at most, each for 60 seconds. They
+///   (RFC 6347, section 4.2.1). After that there are 4 handshakes at most, each for 55 seconds. They
 ///   take some 50 kB each at worst, as [`DtlsConfig`](crate::DtlsConfig) says. When there is another
 ///   the oldest of the network that has the most is dropped, which is an IPv4 address or an IPv6 prefix
 ///   of 64 bits.

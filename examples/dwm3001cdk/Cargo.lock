@@ -131,6 +131,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -343,9 +344,10 @@ dependencies = [
 [[package]]
 name = "dtls-rs"
 version = "0.1.0"
-source = "git+https://github.com/noahdgrant/dtls-rs?rev=89e27000e80f796ccd1b9abaf689c05d3fcb3427#89e27000e80f796ccd1b9abaf689c05d3fcb3427"
+source = "git+https://github.com/noahdgrant/dtls-rs?rev=f0d900aaa76e2388e28b9d3fc5210dee64c1de28#f0d900aaa76e2388e28b9d3fc5210dee64c1de28"
 dependencies = [
  "arrayvec",
+ "chacha20",
  "log",
  "nom",
  "portable-atomic-util",

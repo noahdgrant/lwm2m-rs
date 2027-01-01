@@ -277,9 +277,7 @@ fn an_identity_that_the_server_does_not_know_fails_as_a_wrong_key_does() {
 #[track_caller]
 fn is_refused((mut world, front): (World, Front)) {
     world.client.register();
-    // Each message to the server makes a new session, which it refuses at once.
-    world.pass(1);
-    assert_eq!(world.client.dtls_failure(), Some(DtlsFailure::Alert(51)));
+    // The server waits for the right key until the time for the handshake is over.
     let failed = world.until_event(100);
     let Event::RegisterFailed {
         failure, retry_at, ..
@@ -293,6 +291,28 @@ fn is_refused((mut world, front): (World, Front)) {
     assert_eq!(noted_alert(&world), Some(51));
     assert!(front.connected.borrow().is_empty());
     assert_eq!(world.registration(), None);
+}
+
+/// RFC 5246, section 7.2.2.
+#[test]
+fn a_server_is_told_why_the_client_ends_a_handshake() {
+    let (mut world, front) = with_key(KEY);
+    front.to_device.set(|_| Fate::Lost);
+    let alerts = Rc::<RefCell<Vec<Vec<u8>>>>::default();
+    let heard = Rc::clone(&alerts);
+    front.to_server.with(move |datagram| {
+        if datagram[0] == 21 {
+            heard.borrow_mut().push(datagram[13..].to_vec());
+        }
+        datagram.to_vec()
+    });
+    world.client.register();
+    world.pass(1);
+    front.order.signal(Order::Forge(wrong_hello()));
+    world.settle();
+    assert_eq!(world.client.dtls_failure(), Some(DtlsFailure::Refused));
+    // illegal_parameter, as nobody has offered this cipher suite (RFC 5246, section 7.4.1.3).
+    assert_eq!(*alerts.borrow(), [[2, 47]]);
 }
 
 #[test]

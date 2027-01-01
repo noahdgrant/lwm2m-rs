@@ -41,8 +41,11 @@ There are three features:
 This has been built, and has not run on the board. The board has the identity and the key, in hex, that are there when it is built:
 
 ```sh
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
 LWM2M_IDENTITY=my-device LWM2M_KEY=$(openssl rand -hex 16) cargo run --release --features dtls
 ```
+
+It only fits into the 512 KiB of flash with that `opt-level`.
 
 Without them they are `my-device` and `000102030405060708090a0b0c0d0e0f`, which everyone knows, so that is for a test only. The identity is the endpoint name of the board too, as a server compares the two; without DTLS the name is the number of the chip. A product has a key of its own in each device, and keeps it where nobody can read it. The server then is this, with the same identity and key:
 
@@ -52,16 +55,15 @@ cargo run -p lwm2m-tokio --example server coaps://192.168.77.1:5684 my-device 00
 
 The key exchange and the nonces draw from the random number generator of the chip, with its bias correction on.
 
-`soak` and `dtls` together only fit into the flash with `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, where they take 476 KiB.
-
 ## Size
 
-What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
+What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`, or `"z"` with DTLS:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 394 KiB | 78 KiB |
-| With the client and DTLS (`--features dtls`) | 478 KiB | 102 KiB |
+| With the client | 440 KiB | 78 KiB |
+| With the client and DTLS (`--features dtls`) | 442 KiB | 102 KiB |
+| The same for a run of days (`--features soak,dtls`) | 505 KiB | 106 KiB |
 | Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
 
 Of the RAM, 56 KiB is the heap, and 80 KiB with DTLS, as a handshake can take 15 KiB of it when someone forges datagrams. The README of the [STM32 example](../stm32-nucleo#with-dtls) says what DTLS takes of the heap and the stack, in an emulator. The rest of the chip's 128 KiB is for the stack.

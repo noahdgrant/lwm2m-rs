@@ -58,11 +58,9 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
         .max_queue_tx(MAX_QUEUED)
         // The session decides which of them end a handshake.
         .ignore_unprotected_alerts(true)
-        // It is on by default, and of no use here.
-        .srtp_profiles(&[])
         .with_psk_client(identity, key);
     if let Some(name) = server_name {
-        config = config.with_psk_server_name(name);
+        config = config.with_server_name(name);
     }
     let config = config.build();
     let config = config.map(Arc::new).map_err(|_| DtlsFailure::Unusable)?;
@@ -138,7 +136,9 @@ impl Session {
         now: Duration,
         said: impl FnMut(Said<'_>),
     ) -> Result<(), DtlsFailure> {
-        self.advance(now)?;
+        if let Err(failure) = self.advance(now) {
+            return self.fail(failure, buffer, said);
+        }
         let datagram = buffer.get(..length).unwrap_or_default();
         let result = self.dtls.handle_packet(datagram);
         while let Some(alert) = self.dtls.poll_alert() {
@@ -163,8 +163,10 @@ impl Session {
             }
             self.alert = Some(description);
         }
-        result?;
-        self.poll(buffer, said)
+        match result {
+            Ok(()) => self.poll(buffer, said),
+            Err(error) => self.fail(error.into(), buffer, said),
+        }
     }
 
     /// Encrypts what is to be sent to the server, once connected. What is too long for a record is not
@@ -176,13 +178,14 @@ impl Session {
         now: Duration,
         said: impl FnMut(Said<'_>),
     ) -> Result<(), DtlsFailure> {
-        self.advance(now)?;
-        match self.dtls.send_application_data(data) {
-            Err(Error::RecordTooLarge) => return Ok(()),
-            Err(error) => return Err(error.into()),
-            Ok(_) => {}
+        if let Err(failure) = self.advance(now) {
+            return self.fail(failure, buffer, said);
         }
-        self.poll(buffer, said)
+        match self.dtls.send_application_data(data) {
+            Err(Error::RecordTooLarge) => Ok(()),
+            Err(error) => self.fail(error.into(), buffer, said),
+            Ok(_) => self.poll(buffer, said),
+        }
     }
 
     pub fn handle_timeout(
@@ -191,8 +194,26 @@ impl Session {
         now: Duration,
         said: impl FnMut(Said<'_>),
     ) -> Result<(), DtlsFailure> {
-        self.advance(now)?;
-        self.poll(buffer, said)
+        match self.advance(now) {
+            Ok(()) => self.poll(buffer, said),
+            Err(failure) => self.fail(failure, buffer, said),
+        }
+    }
+
+    /// Ends the session with this, and tells the server why, if there is an alert for that (RFC 5246,
+    /// section 7.2.2).
+    fn fail(
+        &mut self,
+        failure: DtlsFailure,
+        buffer: &mut [u8],
+        mut said: impl FnMut(Said<'_>),
+    ) -> Result<(), DtlsFailure> {
+        let _ = self.poll(buffer, |output| {
+            if matches!(output, Said::Send(_)) {
+                said(output);
+            }
+        });
+        Err(failure)
     }
 
     /// Does what is due. When the time for the handshake is over, a fatal alert that came says why.

@@ -85,10 +85,11 @@ impl Default for DtlsConfig {
 /// it does not have DTLS 1.2 (RFC 7925, section 18), and nothing else.
 ///
 /// A client with a pre-shared key gets the alert `decrypt_error` when the server does not know its
-/// identity, and the same alert when it has a wrong key (RFC 7925, section 6). It comes when the next
-/// whole 100 milliseconds have passed since the message with the identity came. So it does not show
-/// which identities there are, if the server has found the key and computed with it within 100
-/// milliseconds. [`DtlsServer::bind`] says what the function that finds the key has to do for that.
+/// identity, and the same alert when it has a wrong key (RFC 7925, section 6). It comes when the time
+/// for the handshake is over, which is 55 seconds after the server has taken its ClientHello: until then
+/// the right key can still come, and anyone can forge a wrong one (RFC 6347, section 4.1.2.7). So it does
+/// not show which identities there are. [`DtlsServer::bind`] says what the function that finds the key has
+/// to do for that. A client that gives up sooner does not get the alert.
 ///
 /// One whose certificate the server does not know gets `certificate_unknown`. With a raw public key
 /// that is `handshake_failure`, as the alerts about certificates are not for these. One that cannot
@@ -206,7 +207,7 @@ impl DtlsServer {
     /// `keys` gives the key of an identity. It is called in the middle of each handshake, with
     /// what anyone may have sent, and all clients wait for it: it should look in memory, and not
     /// ask a database. It should take equally long for an identity that it knows and for one that it does
-    /// not. The alert for a wrong key does not show a difference below 100 milliseconds, but the server
+    /// not. The alert for a wrong key does not show a difference, but the server
     /// does nothing else meanwhile, so how long it takes to answer anything else can show it, and with
     /// that whether the identity is known. What it reads there can change at any time. A session that
     /// was made with a key goes on when that key is gone.

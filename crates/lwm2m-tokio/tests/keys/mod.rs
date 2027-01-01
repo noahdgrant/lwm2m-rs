@@ -20,6 +20,17 @@ impl Keys {
     pub fn private(&self) -> Vec<u8> {
         decode(self.private)
     }
+
+    /// The public key of the curve P-256 as a compressed point: one coordinate, and whether the other is
+    /// even (SEC 1, section 2.3.3).
+    pub fn compressed(&self) -> Vec<u8> {
+        let public = self.public();
+        let (before, point) = public.split_at(public.len() - 65);
+        let algorithm = &before[2..before.len() - 3];
+        let sign = 2 + (point[64] & 1);
+        let bits = tlv(0x03, &[&[0, sign], &point[1..33]]);
+        tlv(SEQUENCE, &[algorithm, &bits])
+    }
 }
 
 fn decode(hex: &str) -> Vec<u8> {

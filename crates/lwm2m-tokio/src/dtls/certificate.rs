@@ -5,6 +5,7 @@ use std::fmt;
 use x509_cert::{
     certificate::Version,
     der::{Decode, Encode, Error},
+    ext::pkix::KeyUsage,
 };
 
 use super::{DtlsError, MAX_AUTHORITIES, RawKeyPair, RawPublicKey, names};
@@ -71,6 +72,14 @@ impl Certificate {
         names::common_name(&self.read().ok()?)
     }
 
+    /// Whether its key may sign the handshake (RFC 5280, section 4.2.1.3).
+    fn may_sign_handshakes(&self) -> Result<bool, DtlsError> {
+        let contents = self.read().map_err(|_| DtlsError::Certificate)?;
+        let usage = contents.tbs_certificate().get_extension::<KeyUsage>();
+        let usage = usage.map_err(|_| DtlsError::Certificate)?;
+        Ok(usage.is_none_or(|(_, usage)| usage.digital_signature()))
+    }
+
     /// What it says. That is not kept, as it takes several times the memory.
     pub(super) fn read(&self) -> Result<x509_cert::Certificate, Error> {
         x509_cert::Certificate::from_der(&self.der)
@@ -103,12 +112,16 @@ pub struct CertificateKeyPair {
 }
 
 impl CertificateKeyPair {
-    /// `private_key` is as [`RawKeyPair::new`] takes it, and the errors are the same.
+    /// `private_key` is as [`RawKeyPair::new`] takes it, and the errors are the same. It is also
+    /// [`DtlsError::KeyUsage`] when the certificate does not allow its key to sign.
     pub fn new(
         certificate: Certificate,
         private_key: impl Into<Vec<u8>>,
     ) -> Result<Self, DtlsError> {
         let keys = RawKeyPair::new(certificate.public_key.clone(), private_key)?;
+        if !certificate.may_sign_handshakes()? {
+            return Err(DtlsError::KeyUsage);
+        }
         Ok(Self {
             certificate,
             keys,

@@ -16,7 +16,8 @@ use lwm2m_core::{
 
 use super::{
     session::{
-        HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Proof, Session, Setup, configure, io_error,
+        HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Proof, SERVER_HANDSHAKE_TIMEOUT, Session,
+        Setup, configure, io_error,
     },
     sessions::Sessions,
     *,
@@ -33,7 +34,7 @@ mod directory;
 mod names;
 mod raw_public_keys;
 mod server_name;
-mod without_alert;
+mod with_alert;
 
 const KEY: [u8; 16] = [7; 16];
 
@@ -406,13 +407,16 @@ fn with_cookie(hello: &[u8], number: u8, cookie: &[u8; 32]) -> Vec<u8> {
 /// 7.2).
 const DECRYPT_ERROR: [u8; 2] = [2, 51];
 
+/// The type of a record with an alert (RFC 5246, section 6.2.1).
+const ALERT: u8 = 21;
+
 #[test]
 fn an_unknown_identity_and_a_wrong_key_look_the_same() {
     let now = Instant::now();
     let attempt = |make: fn(DtlsConfig, Instant) -> Sessions, identity: &str, secret: &[u8]| {
         let mut server = make(DtlsConfig::default(), now);
         let mut device = Device::with("192.0.2.1:7", identity, secret, None, now);
-        // What the server sends, and when.
+        // What the server sends. How long it waits before it sends the same again is random.
         let mut sent = Vec::new();
         let mut time = now;
         while device.failed.is_none() {
@@ -420,7 +424,7 @@ fn an_unknown_identity_and_a_wrong_key_look_the_same() {
                 server.receive(device.address, &datagram, time);
             }
             for (_, datagram) in take_sent(&mut server) {
-                sent.push((time - now, datagram.len(), datagram[0], datagram[13]));
+                sent.push((datagram.len(), datagram[0], datagram[13]));
                 device.receive(&datagram, time);
             }
             if device.sent.is_empty() && device.failed.is_none() {
@@ -433,11 +437,11 @@ fn an_unknown_identity_and_a_wrong_key_look_the_same() {
         assert!(!device.connected);
         assert_eq!(raw_public_keys::alert(&device), Some(DECRYPT_ERROR[1]));
         // Another test has a server that needs time to look for the key.
-        assert_eq!(time, now + Duration::from_millis(100));
+        assert_eq!(time, now + SERVER_HANDSHAKE_TIMEOUT);
         // The server forgets it too, and says no more.
-        server.handle_timeout(now + HANDSHAKE_TIMEOUT);
         assert_eq!(server.poll_timeout(), None);
         assert!(take_sent(&mut server).is_empty());
+        sent.dedup();
         sent
     };
     for make in [server, server_of_both] {
@@ -479,8 +483,9 @@ fn the_time_of_the_refusal_does_not_show_how_long_the_key_was_looked_for() {
             server.handle_timeout(now());
         }
         loop {
+            // Until then it repeats what it has said, as the client may not have got that.
             let sent = take_sent(&mut server);
-            if let Some((_, alert)) = sent.first() {
+            if let Some((_, alert)) = sent.iter().find(|(_, datagram)| datagram[0] == ALERT) {
                 assert_eq!(alert[13..], DECRYPT_ERROR);
                 assert_eq!(sent.len(), 1);
                 return now() - start;
@@ -490,11 +495,11 @@ fn the_time_of_the_refusal_does_not_show_how_long_the_key_was_looked_for() {
             server.handle_timeout(time);
         }
     };
-    let step = Duration::from_millis(100);
+    let end = SERVER_HANDSHAKE_TIMEOUT;
     for is_apart in [false, true] {
-        assert_eq!(refused_after("stranger", Duration::ZERO, is_apart), step);
-        for lookup in [0, 30, 99].map(Duration::from_millis) {
-            assert_eq!(refused_after("device", lookup, is_apart), step);
+        assert_eq!(refused_after("stranger", Duration::ZERO, is_apart), end);
+        for lookup in [0, 30, 3000].map(Duration::from_millis) {
+            assert_eq!(refused_after("device", lookup, is_apart), end);
         }
     }
 }
@@ -507,38 +512,21 @@ fn split_finished(flight: &[u8]) -> (&[u8], &[u8]) {
 }
 
 #[test]
-fn a_forged_finished_neither_ends_a_handshake_nor_gets_a_larger_answer() {
-    let start = Instant::now();
-    let mut server = server(DtlsConfig::default(), start);
-    let mut device = Device::new("192.0.2.1:7", "device", start);
-    let flight = raw_public_keys::flight(&mut server, &mut device, start);
+fn a_forged_finished_gets_no_answer_and_the_right_one_still_counts() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    let flight = raw_public_keys::flight(&mut server, &mut device, now);
     let (plain, finished) = split_finished(&flight);
-    server.receive(device.address, plain, start);
+    server.receive(device.address, plain, now);
     let mut forged = finished.to_vec();
     *forged.last_mut().unwrap() ^= 1;
-    let mut now = start;
     for _ in 0..3 {
-        // However many there are, there is one answer to them.
-        for _ in 0..3 {
-            server.receive(device.address, &forged, now);
-        }
+        server.receive(device.address, &forged, now);
+        // RFC 6347, section 4.1.2.7.
         assert!(take_sent(&mut server).is_empty());
-        now += Duration::from_millis(100);
-        server.handle_timeout(now);
-        let sent = take_sent(&mut server);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1[13..], DECRYPT_ERROR);
-        assert!(sent[0].1.len() < forged.len());
     }
-    // It does not come when the right one is there in the meantime.
-    server.receive(device.address, &forged, now);
     server.receive(device.address, finished, now);
-    server.handle_timeout(now + Duration::from_millis(100));
-    let sent = take_sent(&mut server);
-    assert!(sent.iter().all(|(_, datagram)| datagram[0] != 21));
-    for (_, datagram) in sent {
-        device.receive(&datagram, now);
-    }
     connect(&mut server, &mut device, now);
 }
 
@@ -792,7 +780,7 @@ fn a_handshake_that_is_not_answered_ends_after_its_time_and_not_before() {
             now = next;
             server.handle_timeout(now);
         }
-        assert_eq!(now, end);
+        assert_eq!(now, start + SERVER_HANDSHAKE_TIMEOUT);
 
         now = start;
         while device.failed.is_none() {

@@ -25,8 +25,12 @@ pub const MAX_PLAINTEXT: usize = 1 << 14;
 /// The largest datagram that is taken: a record that is full, and what protects it.
 pub const MAX_DATAGRAM: usize = MAX_PLAINTEXT + 2048;
 
-/// How long a handshake may take, from the first message that a client sends or a server takes.
+/// How long a handshake may take for a client, from the first message that it sends.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The same for a server. Only when its time is over does it tell a client that the pre-shared key is not
+/// right (RFC 7925, section 6), so it is a little shorter: our own clients then still wait for it.
+pub const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(55);
 
 /// How often a message is sent again at most: after 1 second, and then after twice as long each time.
 /// The library makes each wait up to a quarter shorter or longer, and gives up after the last. With one
@@ -57,8 +61,6 @@ pub fn configure() -> ConfigBuilder {
         .max_queue_rx_bytes(MAX_QUEUED_BYTES)
         // Whoever has the session decides which of them end a handshake.
         .ignore_unprotected_alerts(true)
-        // It is on by default, and of no use here.
-        .srtp_profiles(&[])
 }
 
 /// What sessions are made with.
@@ -182,7 +184,7 @@ impl Setup {
         match proof {
             Proof::PreSharedKey(identity, key) => {
                 if let Some(name) = server_name {
-                    config = config.with_psk_server_name(name);
+                    config = config.with_server_name(name);
                 }
                 Self::new(config.with_psk_client(identity, Arc::new(Only(key))), None)
             }
@@ -450,6 +452,16 @@ pub fn io_error(error: Error) -> io::Error {
         Error::CertificateError(CertificateError::PeerRejected(reason)) => {
             io::Error::new(io::ErrorKind::PermissionDenied, refused(reason))
         }
+        // What this side is to show. The key pairs are checked when they are made.
+        Error::CertificateError(
+            error @ (CertificateError::NoCredentials
+            | CertificateError::PrivateKeyMismatch
+            | CertificateError::CompressedPublicKey
+            | CertificateError::KeyUsageForbidsSigning),
+        ) => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            Error::CertificateError(error).to_string(),
+        ),
         error => io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string()),
     }
 }

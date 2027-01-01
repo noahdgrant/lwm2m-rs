@@ -20,7 +20,10 @@ use super::{
     DtlsConfig, DtlsCredentials, DtlsPeer,
     calls::Call,
     credentials::{Claim, Clients, Identity},
-    session::{MAX_DATAGRAM, Output, Own, Session, Setup, configure, suites_with_cbc},
+    session::{
+        MAX_DATAGRAM, Output, Own, SERVER_HANDSHAKE_TIMEOUT, Session, Setup, configure,
+        suites_with_cbc,
+    },
 };
 use crate::UdpPeer;
 
@@ -105,6 +108,7 @@ impl Trust {
         let has_pre_shared_keys = pre_shared_keys.is_some() || !has_own;
         let clients = Arc::new(Clients::new(pre_shared_keys, endpoints, owners));
         let mut config = configure()
+            .handshake_timeout(SERVER_HANDSHAKE_TIMEOUT)
             .kx_groups(&GROUPS)
             .max_handshake_bytes(MAX_HANDSHAKE_BYTES);
         if has_pre_shared_keys {

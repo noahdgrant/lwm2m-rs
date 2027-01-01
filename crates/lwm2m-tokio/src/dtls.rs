@@ -91,6 +91,12 @@ pub enum DtlsError {
     PrivateKey,
     /// The private key is not that of the public key, or of the certificate.
     KeyPair,
+    /// The public key to show, or that of the certificate, is a compressed point. DTLS 1.2 only has
+    /// uncompressed ones (RFC 8422, sections 5.1.2 and 5.6).
+    CompressedKey,
+    /// The certificate to show does not allow its key to sign: it has a key usage without
+    /// digitalSignature (RFC 5246, sections 7.4.2 and 7.4.6).
+    KeyUsage,
     /// The certificate is not that of an authority: it may not sign others.
     Authority,
     /// The certificate usage needs an authority that is trusted in any case, and there is none:
@@ -119,6 +125,8 @@ impl fmt::Display for DtlsError {
             }
             Self::PrivateKey => f.write_str("not a private key of P-256 or P-384 in DER"),
             Self::KeyPair => f.write_str("the private key is not that of the public key"),
+            Self::CompressedKey => f.write_str("the public key to show is a compressed point"),
+            Self::KeyUsage => f.write_str("the certificate does not allow its key to sign"),
             Self::Authority => f.write_str("not a certificate of an authority"),
             Self::NoAuthorities => f.write_str("there is no authority that is trusted in any case"),
             Self::TooManyAuthorities => write!(

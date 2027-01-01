@@ -77,6 +77,11 @@ impl Template {
         self.signed_as(&self.subject, keys)
     }
 
+    /// With this public key, in DER.
+    pub fn with_public_key(self, public_key: Vec<u8>) -> Self {
+        Self { public_key, ..self }
+    }
+
     /// With this name, which [`directory_name`] makes.
     pub fn called(self, subject: &[u8]) -> Self {
         let subject = subject.to_vec();

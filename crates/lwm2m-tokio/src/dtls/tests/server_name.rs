@@ -188,7 +188,7 @@ fn the_library_takes_the_names_that_are_asked_for_and_no_others() {
     let takes = |name: &str| {
         let resolver = Arc::new(Only(key(&KEY)));
         let config = configure().with_psk_client(b"device".to_vec(), resolver);
-        config.with_psk_server_name(name).build().is_ok()
+        config.with_server_name(name).build().is_ok()
     };
     for name in odd_names() {
         let expected = name_to_ask_for(&name) == Ok(Some(&name));

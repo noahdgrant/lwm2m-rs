@@ -369,8 +369,7 @@ impl Owners {
 
 impl PskResolver for Clients {
     /// For an identity with no key `dtls-rs` goes on with a random one. The handshake then fails with the
-    /// same alert as with a wrong key. Its time does not show how long this took, if that was less than
-    /// 100 milliseconds.
+    /// same alert as with a wrong key, when the time for it is over.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
         self.find_key(identity).map(|key| key.to_vec())
     }

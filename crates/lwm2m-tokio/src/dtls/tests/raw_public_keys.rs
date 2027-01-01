@@ -5,6 +5,7 @@ use std::io;
 use dtls::{Credentials, Dtls, DtlsCertificate, PeerRejected, PeerVerifier, SecurityError};
 
 use super::{super::session::io_error, *};
+use crate::keys::{SIGNS_CERTIFICATES, Template};
 
 /// What an alert says of a raw public key that is not accepted. Those about certificates, such as
 /// certificate_unknown, are not for these (RFC 7925, section 6).
@@ -35,7 +36,8 @@ impl PeerVerifier for Anyone {
 
 /// A client that shows this, and trusts anyone.
 pub fn careless(show: impl FnOnce(Credentials) -> Credentials, now: Instant) -> Device {
-    let config = Arc::new(configure().build().unwrap());
+    let config = configure().send_chain_not_listed(true);
+    let config = Arc::new(config.build().unwrap());
     let credentials = show(Credentials::new(Arc::new(Anyone)));
     let dtls = Dtls::new_12_with_credentials(config, credentials, now).unwrap();
     Device::of(HERE, Session::of(dtls, now))
@@ -342,6 +344,37 @@ fn a_private_key_goes_with_its_public_key() {
     assert_eq!(attempt(&DEVICE, DEVICE.public()), DtlsError::PrivateKey);
     let half = DEVICE.private()[..60].to_vec();
     assert_eq!(attempt(&DEVICE, half), DtlsError::PrivateKey);
+}
+
+#[test]
+fn a_raw_public_key_that_is_a_compressed_point_is_not_shown() {
+    // It is a key, and the server may have it in that form to compare with.
+    let compressed = RawPublicKey::new(DEVICE.compressed()).unwrap();
+    let result = RawKeyPair::new(compressed, DEVICE.private());
+    assert_eq!(result.unwrap_err(), DtlsError::CompressedKey);
+}
+
+/// The key pairs let none of these through.
+#[test]
+fn what_the_library_does_not_show_is_wrong_input() {
+    let compressed = Template::new("device", &DEVICE).with_public_key(DEVICE.compressed());
+    let forbidden = Template::new("device", &DEVICE).usage(SIGNS_CERTIFICATES);
+    let certified = |template: Template| dtls::DtlsCertificate {
+        certificate: template.self_signed(&DEVICE),
+        private_key: DEVICE.private(),
+    };
+    let new = || Credentials::new(Arc::new(Anyone));
+    for credentials in [
+        new(),
+        new().with_raw_public_key(DEVICE.compressed(), DEVICE.private()),
+        new().with_certificate(certified(compressed)),
+        new().with_certificate(certified(forbidden)),
+    ] {
+        let config = Arc::new(configure().build().unwrap());
+        let result = Dtls::new_12_with_credentials(config, credentials, Instant::now());
+        let error = io_error(result.map(drop).unwrap_err());
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+    }
 }
 
 #[test]

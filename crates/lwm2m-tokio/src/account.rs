@@ -110,7 +110,12 @@ impl AccountConnector {
             move |error| UnsupportedAccount {
                 uri: account.uri.clone(),
                 // A connector is given the server too, which may be what is wrong.
-                resource: (!matches!(error, DtlsError::Server(_))).then_some(resource),
+                resource: match error {
+                    DtlsError::Server(_) => None,
+                    // The private key is given with it, and is right.
+                    DtlsError::CompressedKey | DtlsError::KeyUsage => Some(PUBLIC_KEY_OR_IDENTITY),
+                    _ => Some(resource),
+                },
             }
         };
         let (scheme, rest) = account.uri.split_once("://").ok_or_else(unsupported)?;
@@ -540,8 +545,19 @@ mod tests {
             let credentials = raw_public_key(public, private, server);
             assert_eq!(resource("coaps://localhost", &credentials), Some(expected));
         }
+        // DTLS 1.2 does not have a compressed point, and the private key is right.
+        let compressed = DEVICE.compressed();
+        let credentials = raw_public_key(&compressed, &private, &server);
+        assert_eq!(resource("coaps://localhost", &credentials), Some(3));
         let certified = Template::new("device", &DEVICE).self_signed(&DEVICE);
+        let compressed = Template::new("device", &DEVICE).with_public_key(compressed);
         for (expected, own, private, server) in [
+            (
+                3,
+                &compressed.self_signed(&DEVICE)[..],
+                &private[..],
+                &certified[..],
+            ),
             (3, &b""[..], &private[..], &certified[..]),
             // A raw public key, which is not in a certificate.
             (3, &public, &private, &certified),
