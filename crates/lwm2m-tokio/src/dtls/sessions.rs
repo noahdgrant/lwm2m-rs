@@ -172,8 +172,10 @@ impl Trust {
         }
         let has_own = own.raw_public_key.is_some() || own.certificate.is_some();
         let shown = has_own.then(|| (own.clone(), clients.clone() as Arc<dyn PeerVerifier>));
+        let mut setup = Setup::new(config, shown);
+        setup.relied = clients.relied().cloned();
         Self {
-            setup: Setup::new(config, shown),
+            setup,
             clients,
             own,
             suites,
@@ -539,6 +541,17 @@ impl Sessions {
     /// Ends every session, and tells the clients.
     pub fn close(&mut self) {
         while let Some((&number, _)) = self.sessions.first_key_value() {
+            self.end(number, true);
+        }
+    }
+
+    /// Ends every session whose peer has shown a certificate that was revoked since, and forgets what has come
+    /// in it. A handshake where that is so can go on, and is then a session to end.
+    pub fn end_revoked(&mut self) {
+        let sessions = self.sessions.iter();
+        let sessions = sessions.filter(|(_, established)| established.session.is_revoked());
+        for number in sessions.map(|(number, _)| *number).collect::<Vec<_>>() {
+            self.received.retain(|(peer, _)| peer.session != number);
             self.end(number, true);
         }
     }

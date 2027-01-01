@@ -8,6 +8,7 @@ mod listener;
 mod names;
 mod path;
 mod raw;
+mod revoked;
 mod server;
 mod session;
 mod sessions;
@@ -26,6 +27,7 @@ pub use client::{DtlsConnection, DtlsConnector};
 pub use credentials::{DtlsCredentials, DtlsIdentity};
 pub use listener::DtlsListener;
 pub use raw::{RawKeyPair, RawPublicKey};
+pub use revoked::{RevokedCertificate, RevokedCertificates};
 pub use server::{DtlsConfig, DtlsHandle, DtlsPeer, DtlsServer};
 pub use store::{DtlsSession, DtlsSessionStore};
 pub(crate) use trust::Stored;
@@ -101,6 +103,8 @@ pub enum DtlsError {
     KeyUsage,
     /// The certificate is not that of an authority: it may not sign others.
     Authority,
+    /// The name of who signed a revoked certificate is not one in DER.
+    Issuer,
     /// The certificate usage needs an authority that is trusted in any case, and there is none:
     /// see [`CertificateChecks`].
     NoAuthorities,
@@ -130,6 +134,7 @@ impl fmt::Display for DtlsError {
             Self::CompressedKey => f.write_str("the public key to show is a compressed point"),
             Self::KeyUsage => f.write_str("the certificate does not allow its key to sign"),
             Self::Authority => f.write_str("not a certificate of an authority"),
+            Self::Issuer => f.write_str("not the name of an authority in DER"),
             Self::NoAuthorities => f.write_str("there is no authority that is trusted in any case"),
             Self::TooManyAuthorities => write!(
                 f,

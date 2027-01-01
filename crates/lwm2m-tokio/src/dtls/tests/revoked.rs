@@ -1,0 +1,452 @@
+//! Certificates that were revoked (LwM2M Transport 1.1.1, section 5.2.8.6, and RFC 7925, section 4.4.3).
+
+use dtls::{PeerRejected::CertificateRevoked, PeerVerifier};
+use lwm2m_core::bootstrap::{CertificateUsage, Matching};
+use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use sha2::{Digest, Sha256};
+
+use super::{
+    authorities::{certificate, chain, client_says, device, parts, server, server_says},
+    raw_public_keys::HERE,
+    resumption::{again, keeping},
+    *,
+};
+use crate::keys::{ECDSA_SHA256, Template, ed25519, name};
+
+const ELSEWHERE: &str = "192.0.2.5:9";
+
+/// As in the other tests, each with a number of its own: what the server shows, and its authority.
+fn middle() -> Template {
+    super::authorities::middle().numbered(6)
+}
+
+fn root() -> Certificate {
+    let root = super::authorities::root().numbered(7);
+    certificate(root.self_signed(&P384))
+}
+
+fn shown() -> Vec<Vec<u8>> {
+    chain(&server().numbered(5), &middle())
+}
+
+fn checks(revoked: &RevokedCertificates) -> CertificateChecks {
+    let checks = CertificateChecks::new().with_authority(root()).unwrap();
+    checks.with_revoked(revoked.clone())
+}
+
+fn hash(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// A list of this one.
+fn only(revoked: RevokedCertificate) -> RevokedCertificates {
+    let list = RevokedCertificates::new();
+    list.add(revoked);
+    list
+}
+
+/// Both ways to say that this one was revoked.
+fn both(certificate: &Certificate) -> [RevokedCertificate; 2] {
+    let key = hash(certificate.public_key().as_der());
+    [
+        RevokedCertificate::of(certificate).unwrap(),
+        RevokedCertificate::with_public_key(key),
+    ]
+}
+
+#[test]
+fn a_client_refuses_a_revoked_certificate_with_each_certificate_usage() {
+    use CertificateUsage::*;
+
+    let shown = shown();
+    let with_root = [shown.clone(), vec![root().as_der().to_vec()]].concat();
+    let all = with_root.clone().map_to_certificates();
+    for (usage, place) in [
+        (CaConstraint, 1),
+        (CaConstraint, 2),
+        (ServiceCertificateConstraint, 0),
+        (TrustAnchorAssertion, 1),
+        (TrustAnchorAssertion, 2),
+        (DomainIssuedCertificate, 0),
+    ] {
+        let (stored, key) = (&all[place], all[place].public_key().as_der());
+        for (matching, bytes) in [
+            (Matching::Exact, stored.as_der()),
+            (Matching::Exact, key),
+            (Matching::Sha256, &hash(stored.as_der())),
+            (Matching::Sha256, &hash(key)),
+        ] {
+            let what = format!("{usage:?} {place} {matching:?} {}", bytes.len());
+            // Of the hash of an authority that is not shown nobody can tell.
+            let has_to_show = matching != Matching::Exact && place == 2;
+            let chain = if has_to_show { &with_root } else { &shown };
+            let says = |revoked: &RevokedCertificates| {
+                let expected = ServerCertificate::new(usage, matching, bytes).unwrap();
+                client_says(expected.with_checks(checks(revoked)), chain)
+            };
+            let list = RevokedCertificates::new();
+            assert_eq!(says(&list), Ok(()), "{what}");
+            for (at, one) in all.iter().enumerate() {
+                // The root does not matter when the server need not lead to it: with its own certificate, and
+                // with that of the authority before the root.
+                let ends_before =
+                    usage == DomainIssuedCertificate || usage == TrustAnchorAssertion && place == 1;
+                let counts = at < 2 || !ends_before || has_to_show;
+                for (way, revoked) in both(one).into_iter().enumerate() {
+                    // Of an authority that is known by its key alone nothing else is known, unless it is
+                    // shown.
+                    let is_known =
+                        at < 2 || way == 1 || bytes != key || usage != TrustAnchorAssertion;
+                    list.replace([revoked]);
+                    let expected = match counts && is_known {
+                        true => Err(CertificateRevoked),
+                        false => Ok(()),
+                    };
+                    assert_eq!(says(&list), expected, "{what} {at} {way}");
+                }
+            }
+            // It counts as the list is now.
+            list.replace([]);
+            assert_eq!(says(&list), Ok(()), "{what}");
+        }
+    }
+}
+
+trait MapToCertificates {
+    fn map_to_certificates(self) -> Vec<Certificate>;
+}
+
+impl MapToCertificates for Vec<Vec<u8>> {
+    fn map_to_certificates(self) -> Vec<Certificate> {
+        self.into_iter().map(certificate).collect()
+    }
+}
+
+/// RFC 5280, section 5.3.
+#[test]
+fn a_certificate_is_named_by_its_issuer_and_its_number() {
+    let shown = shown();
+    let says = |issuer: &str, number: &[u8]| {
+        let revoked = RevokedCertificate::new(&name(issuer), number).unwrap();
+        client_says(
+            ServerCertificate::from(certificate(shown[0].clone()))
+                .with_checks(checks(&only(revoked))),
+            &shown,
+        )
+    };
+    assert_eq!(says("middle", &[5]), Err(CertificateRevoked));
+    // A number in DER can have a zero before it, and a list of something else more of them.
+    assert_eq!(says("middle", &[0, 0, 5]), Err(CertificateRevoked));
+    assert_eq!(says("middle", &[5, 0]), Ok(()));
+    assert_eq!(says("middle", &[4]), Ok(()));
+    assert_eq!(says("root", &[5]), Ok(()));
+    for malformed in [&b""[..], b"middle", &name("middle")[1..]] {
+        let error = RevokedCertificate::new(malformed, &[5]).unwrap_err();
+        assert_eq!(error, DtlsError::Issuer);
+    }
+}
+
+/// With the same r, the signature with -s is right too, whoever has made it.
+#[test]
+fn another_signature_makes_no_other_certificate() {
+    let server = server().numbered(5);
+    let sign = |negates: bool| {
+        move |data: &[u8]| {
+            let private = OTHER.private();
+            let start = private.windows(5).position(|it| it == [2, 1, 1, 4, 32]);
+            let scalar = &private[start.unwrap() + 5..][..32];
+            let signature: Signature = SigningKey::from_slice(scalar).unwrap().sign(data);
+            let (r, s) = signature.split_scalars();
+            let s = if negates { -s } else { s };
+            let signature = Signature::from_scalars(r, s).unwrap();
+            signature.to_der().as_bytes().to_vec()
+        }
+    };
+    let [one, other] =
+        [false, true].map(|negates| server.finished("middle", ECDSA_SHA256, sign(negates)));
+    assert_ne!(one, other);
+    let list = RevokedCertificates::new();
+    let says = || {
+        let expected = ServerCertificate::signed_by(root()).unwrap();
+        let shown = [other.clone(), middle().signed_by("root", &P384)];
+        client_says(expected.with_checks(checks(&list)), &shown)
+    };
+    assert_eq!(says(), Ok(()));
+    list.add(RevokedCertificate::of(&certificate(one)).unwrap());
+    assert_eq!(says(), Err(CertificateRevoked));
+}
+
+/// Also one that is of no use here, as its key is of another kind.
+#[test]
+fn a_revoked_certificate_is_refused_wherever_the_server_shows_it() {
+    let spare = Template::new("spare", &DEVICE).numbered(8);
+    let spare = spare.with_public_key(ed25519()).signed_by("root", &P384);
+    assert!(Certificate::new(&spare[..]).is_err());
+    let shown = [shown(), vec![spare]].concat();
+    let list = RevokedCertificates::new();
+    let says = || {
+        let expected = ServerCertificate::signed_by(root()).unwrap();
+        client_says(expected.with_checks(checks(&list)), &shown)
+    };
+    assert_eq!(says(), Ok(()));
+    for revoked in [
+        RevokedCertificate::new(&name("root"), &[8]).unwrap(),
+        RevokedCertificate::with_public_key(hash(&ed25519())),
+    ] {
+        list.replace([revoked]);
+        assert_eq!(says(), Err(CertificateRevoked));
+    }
+}
+
+#[test]
+fn a_revoked_authority_does_not_keep_a_server_from_another_one() {
+    // The same authority with a later certificate.
+    let next = super::authorities::root().numbered(9);
+    let next = certificate(next.self_signed(&P384));
+    let list = RevokedCertificates::new();
+    let usage = CertificateUsage::ServiceCertificateConstraint;
+    let shown = shown();
+    for both in [[root(), next.clone()], [next.clone(), root()]] {
+        let says = |revoked: &[&Certificate]| {
+            let revoked = revoked.iter().map(|one| RevokedCertificate::of(one));
+            list.replace(revoked.map(Result::unwrap));
+            let mut checks = CertificateChecks::new().with_revoked(list.clone());
+            for authority in &both {
+                checks = checks.with_authority(authority.clone()).unwrap();
+            }
+            let expected = ServerCertificate::new(usage, Matching::Exact, &shown[0][..]).unwrap();
+            client_says(expected.with_checks(checks), &shown)
+        };
+        assert_eq!(says(&[&root()]), Ok(()));
+        assert_eq!(says(&[&next]), Ok(()));
+        assert_eq!(says(&[&root(), &next]), Err(CertificateRevoked));
+    }
+}
+
+/// The server and its authorities, as it shows them, and what a device has.
+fn own(leaf: Template, keys: &Keys) -> CertificateKeyPair {
+    let [leaf, middle] = <[_; 2]>::try_from(chain(&leaf, &middle())).unwrap();
+    let own = CertificateKeyPair::new(certificate(leaf), keys.private()).unwrap();
+    own.with_authorities([certificate(middle)])
+}
+
+fn sessions(revoked: &RevokedCertificates, now: Instant) -> Sessions {
+    let credentials = DtlsCredentials::new().with_certificate_authorities(
+        own(server().numbered(5), &SERVER),
+        checks(revoked),
+        Certificate::endpoint_name,
+    );
+    Sessions::new(DtlsConfig::default(), credentials, now)
+}
+
+fn setup(expected: ServerCertificate, revoked: &RevokedCertificates) -> Setup {
+    let expected = expected.with_checks(checks(revoked));
+    let verifier = expected.verifier("example.com").unwrap();
+    keeping(&Proof::Certificate(
+        own(device().numbered(4), &DEVICE),
+        verifier,
+    ))
+}
+
+/// Has the two talk until the device refuses the server, and gives the alert that it sends then.
+fn alert_of(server: &mut Sessions, device: &mut Device, now: Instant) -> u8 {
+    while device.failed.is_none() {
+        let sent = device.take_sent();
+        assert!(!sent.is_empty() && !device.connected);
+        for datagram in sent {
+            server.receive(device.address, &datagram, now);
+        }
+        for (_, datagram) in take_sent(server) {
+            device.receive(&datagram, now);
+        }
+    }
+    let sent = device.take_sent().concat();
+    let sent: Vec<_> = records(&sent).map(|record| record.fragment).collect();
+    let [[FATAL, description]] = sent[..] else {
+        panic!("{sent:?}");
+    };
+    let error = io_error(device.failed.take().unwrap());
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("revoked"), "{error}");
+    *description
+}
+
+/// Each certificate that a session of a client relies on, whether or not the server has to show it. A client that
+/// has the certificate of its server in full does not get it (RFC 7924).
+#[test]
+fn a_client_does_not_go_on_with_the_session_of_a_server_whose_certificate_was_revoked() {
+    let now = Instant::now();
+    let shown = shown();
+    let usage = CertificateUsage::ServiceCertificateConstraint;
+    let known = || ServerCertificate::new(usage, Matching::Exact, &shown[0][..]).unwrap();
+    let signed = || ServerCertificate::signed_by(root()).unwrap();
+    let key = P384.public();
+    let usage = CertificateUsage::TrustAnchorAssertion;
+    let by_key = || ServerCertificate::new(usage, Matching::Exact, key.clone()).unwrap();
+    let exactly = || ServerCertificate::exactly(certificate(shown[0].clone()));
+    let [leaf, middle] = [0, 1].map(|at| certificate(shown[at].clone()));
+    let cases: [(&dyn Fn() -> ServerCertificate, Vec<RevokedCertificate>); 4] = [
+        (
+            &signed,
+            [both(&leaf), both(&middle), both(&root())].concat(),
+        ),
+        (
+            &by_key,
+            vec![RevokedCertificate::with_public_key(hash(&key))],
+        ),
+        (&known, [both(&leaf), both(&root())].concat()),
+        (&exactly, both(&leaf).to_vec()),
+    ];
+    for (expected, revoked) in cases {
+        for revoked in revoked {
+            let list = RevokedCertificates::new();
+            let mut server = sessions(&RevokedCertificates::new(), now);
+            let mut first = Device::start(HERE, &setup(expected(), &list), now);
+            connect(&mut server, &mut first, now);
+            assert!(!first.session.is_revoked());
+            // What is revoked beside it changes nothing.
+            list.add(RevokedCertificate::new(&name("middle"), &[99]).unwrap());
+            let mut second = again(ELSEWHERE, &setup(expected(), &list), &first, now);
+            connect(&mut server, &mut second, now);
+            assert!(second.session.is_resumed() && !second.session.is_revoked());
+
+            // Neither session counts any more, and no other begins with them, also when the next client has
+            // another list.
+            list.add(revoked.clone());
+            assert!(first.session.is_revoked() && second.session.is_revoked());
+            for list in [list, only(revoked)] {
+                let mut third = again(HERE, &setup(expected(), &list), &second, now);
+                assert_eq!(alert_of(&mut server, &mut third, now), 44);
+            }
+        }
+    }
+}
+
+/// A device that its bootstrap server connects to, which is the DTLS client then. However far the two are,
+/// nothing of that server is left, nor what it has sent and nobody has read.
+#[test]
+fn a_device_ends_all_that_a_server_with_a_revoked_certificate_has_begun() {
+    let now = Instant::now();
+    let shown = shown();
+    let other = certificate(chain(&device().numbered(4), &middle())[0].clone());
+    let expected = ServerCertificate::exactly(other).verifier("localhost");
+    let server = Proof::Certificate(own(server().numbered(5), &SERVER), expected.unwrap());
+    let server = client(server);
+    let revoked = RevokedCertificate::of(&certificate(shown[0].clone())).unwrap();
+    for last in 0.. {
+        let list = RevokedCertificates::new();
+        let account = || {
+            let expected = ServerCertificate::signed_by(root()).unwrap();
+            let expected = expected.with_server_name("example.com");
+            let own = own(device().numbered(4), &DEVICE);
+            let expected = expected.with_checks(checks(&list));
+            DtlsConnector::with_certificate("192.0.2.1:5684", own, expected).unwrap()
+        };
+        let mut sessions = Sessions::of_device(4, Duration::from_secs(300), now);
+        let mut server = Device::start(HERE, &server, now);
+        let mut count = 0;
+        let mut has_said = false;
+        loop {
+            if server.connected && !has_said {
+                has_said = true;
+                server.send(b"hello", now);
+            }
+            let sent = server.take_sent();
+            if sent.is_empty() {
+                break;
+            }
+            for datagram in sent {
+                if count == last {
+                    list.add(revoked.clone());
+                    sessions.end_revoked();
+                }
+                count += 1;
+                if let Some(hello) = sessions.receive(server.address, &datagram, now) {
+                    let credentials = account().to_credentials();
+                    sessions.begin(server.address, &hello, credentials, now);
+                }
+            }
+            for (_, datagram) in take_sent(&mut sessions) {
+                server.receive(&datagram, now);
+            }
+        }
+        if count <= last {
+            // It has all that there is.
+            assert!(has_said && !sessions.is_empty());
+            list.add(revoked);
+            sessions.end_revoked();
+            assert!(sessions.is_empty());
+            assert!(sessions.poll_received().is_none());
+            for (_, datagram) in take_sent(&mut sessions) {
+                server.receive(&datagram, now);
+            }
+            assert!(server.closed);
+            return;
+        }
+        assert!(sessions.is_empty(), "{last}");
+    }
+}
+
+/// The server asks again for a session of before. One that is open goes on.
+#[test]
+fn a_server_refuses_a_client_whose_certificate_was_revoked_in_each_handshake() {
+    let now = Instant::now();
+    let shown = chain(&device().numbered(4), &middle());
+    let all = [shown.clone(), vec![root().as_der().to_vec()]].concat();
+    for revoked in all.map_to_certificates().iter().flat_map(both) {
+        let list = RevokedCertificates::new();
+        assert_eq!(server_says(checks(&list), &shown), Ok("device".into()));
+        let mut server = sessions(&list, now);
+        let expected = ServerCertificate::exactly(certificate(self::shown()[0].clone()));
+        let setup = setup(expected, &RevokedCertificates::new());
+        let mut first = Device::start(HERE, &setup, now);
+        let peer = connect(&mut server, &mut first, now);
+
+        list.add(revoked);
+        assert_eq!(server_says(checks(&list), &shown), Err(CertificateRevoked));
+        for mut next in [
+            again(ELSEWHERE, &setup, &first, now),
+            Device::start(ELSEWHERE, &setup, now),
+        ] {
+            exchange(&mut server, &mut next, now);
+            assert!(!next.connected);
+            assert_eq!(super::raw_public_keys::alert(&next), Some(44));
+        }
+        assert!(works(&mut server, &mut first, &peer, now));
+    }
+}
+
+/// A server that knows a certificate, and has the list for others.
+#[test]
+fn a_server_refuses_a_revoked_certificate_that_it_knows() {
+    let own = own(server(), &SERVER);
+    let list = RevokedCertificates::new();
+    let credentials = DtlsCredentials::new()
+        .with_certificates(own.clone(), |_| Some("known".to_owned()))
+        .with_certificate_authorities(own, checks(&list), |_| None);
+    let clients = super::super::credentials::Clients::new(None, None, credentials.owners);
+    let shown = vec![device().self_signed(&DEVICE)];
+    let known = clients.verify_certificate(&parts(&shown));
+    assert_eq!(known, Ok(Some("known".into())));
+    list.add(RevokedCertificate::with_public_key(hash(&DEVICE.public())));
+    let refused = clients.verify_certificate(&parts(&shown));
+    assert_eq!(refused, Err(CertificateRevoked));
+}
+
+#[test]
+fn what_is_revoked_can_be_read_in_a_log() {
+    let [by_number, by_key] = both(&certificate(shown()[0].clone()));
+    assert_eq!(
+        format!("{by_number:?}"),
+        "RevokedCertificate(\"CN=middle\", 05)"
+    );
+    let by_key = format!("{by_key:?}");
+    assert!(
+        by_key.starts_with("RevokedCertificate(SHA-256 "),
+        "{by_key}"
+    );
+    let list = RevokedCertificates::default();
+    list.add(by_number.clone());
+    list.add(by_number);
+    assert_eq!(format!("{list:?}"), "RevokedCertificates(1)");
+}

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use dtls::{Error, ReceivedAlert, crypto::Dtls12CipherSuite};
+use dtls::{Error, PeerRejected, ReceivedAlert, crypto::Dtls12CipherSuite};
 use lwm2m_core::{
     dtls::{FATAL, MaxFragmentLength, fails_handshake, name_to_ask_for},
     registration::ProtocolVersion,
@@ -14,8 +14,9 @@ use tokio::time::{Instant, sleep_until};
 
 use super::{
     CertificateKeyPair, DtlsCredentials, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair,
-    RawPublicKey, ServerCertificate,
-    session::{ClientOptions, MAX_DATAGRAM, Output, Proof, Session, Setup, io_error},
+    RawPublicKey, RevokedCertificates, ServerCertificate,
+    revoked::{Relied, or_never},
+    session::{ClientOptions, MAX_DATAGRAM, Output, Proof, Session, Setup, io_error, refused},
     trust::Stored,
 };
 use crate::{Alert, Connection, Connector, Received, UdpConnection, UdpConnector, udp::copy};
@@ -296,6 +297,14 @@ impl DtlsConnector {
             && self.max_fragment_length == other.max_fragment_length
     }
 
+    /// The list of what was revoked, if it goes by certificates.
+    pub(super) fn revoked(&self) -> Option<&RevokedCertificates> {
+        match &self.proof {
+            Proof::Certificate(_, server) => Some(server.revoked()),
+            _ => None,
+        }
+    }
+
     /// How often a connection checks whether the device has another address: see
     /// [`UdpConnector::check_address`]. With another address the session ends, and the next one starts
     /// with a new handshake.
@@ -450,6 +459,18 @@ impl DtlsConnection {
         }
     }
 
+    /// The certificates that it relies on still count: otherwise it is over (LwM2M Transport 1.1.1, section
+    /// 5.2.8.6).
+    fn check_revoked(&self) -> io::Result<()> {
+        match self.session.is_revoked() {
+            true => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                refused(PeerRejected::CertificateRevoked),
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// Waits for something to happen to the session. It can be dropped and called again.
     async fn step(&mut self) -> io::Result<()> {
         // The server is told why, before this ends.
@@ -460,7 +481,11 @@ impl DtlsConnection {
         if self.closed {
             return Err(ended_by(CLOSE_NOTIFY));
         }
+        // What changes from here on is not missed.
+        let changed = self.session.relied().map(Relied::changed);
+        self.check_revoked()?;
         let output = tokio::select! {
+            () = or_never(changed) => return self.check_revoked(),
             length = self.udp.receive(&mut self.buffer) => {
                 let datagram = self.buffer.get(..length?).unwrap_or_default();
                 self.session.receive(datagram, Instant::now().into_std())
@@ -515,6 +540,7 @@ impl DtlsConnection {
 impl Connection for DtlsConnection {
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         loop {
+            self.check_revoked()?;
             if let Some(data) = self.received.pop_front() {
                 return Ok(copy(&data, buffer));
             }
@@ -524,6 +550,7 @@ impl Connection for DtlsConnection {
 
     async fn receive_or_alert(&mut self, buffer: &mut [u8]) -> io::Result<Received> {
         loop {
+            self.check_revoked()?;
             if let Some(alert) = self.alert.take() {
                 return Ok(Received::Alert(alert));
             }
@@ -535,6 +562,7 @@ impl Connection for DtlsConnection {
     }
 
     async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
+        self.check_revoked()?;
         let output = self.session.send(datagram, Instant::now().into_std())?;
         self.take(output);
         self.flush().await;

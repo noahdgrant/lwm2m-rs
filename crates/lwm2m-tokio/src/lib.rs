@@ -100,8 +100,14 @@
     not(feature = "dtls"),
     doc = "  or another one: without the time none is accepted."
 )]
-//!   Nothing finds out whether an authority has revoked one, so an application that has to know
-//!   compares with a list of its own, or gives its devices certificates that end soon.
+#![cfg_attr(
+    feature = "dtls",
+    doc = "  Nothing asks an authority whether it has revoked one. The application gives those that are\n  revoked, such as from an update, and can change that [list](RevokedCertificates) at any time."
+)]
+#![cfg_attr(
+    not(feature = "dtls"),
+    doc = "  Nothing asks an authority whether it has revoked one. The application gives those that are."
+)]
 //! - Name constraints on directory names, such as `O=Factory`, are not in the library that follows
 //!   certificates to an authority, `rustls-webpki`. It refuses every certificate below an authority with
 //!   one. If yours has one, add [these lines](#name-constraints-on-directory-names) to your workspace.
@@ -208,7 +214,7 @@ pub use dtls::{
     Certificate, CertificateChecks, CertificateKeyPair, DtlsConfig, DtlsConnection, DtlsConnector,
     DtlsCredentials, DtlsDevice, DtlsError, DtlsHandle, DtlsIdentity, DtlsListener, DtlsPeer,
     DtlsServer, DtlsSession, DtlsSessionStore, EndpointIsIdentity, PreSharedKey, RawKeyPair,
-    RawPublicKey, ServerCertificate,
+    RawPublicKey, RevokedCertificate, RevokedCertificates, ServerCertificate,
 };
 pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 #[cfg(feature = "dtls")]

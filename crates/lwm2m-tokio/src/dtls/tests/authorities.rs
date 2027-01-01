@@ -38,13 +38,13 @@ pub(super) fn middle() -> Template {
     Template::new("middle", &OTHER).authority().usage(usage)
 }
 
-fn server() -> Template {
+pub(super) fn server() -> Template {
     let names = [(DNS_NAME, &b"example.com"[..])];
     let template = Template::new("server", &SERVER).names(&names);
     template.usage(SIGNS).purpose(SERVER_AUTH)
 }
 
-fn device() -> Template {
+pub(super) fn device() -> Template {
     Template::new("device", &DEVICE)
         .usage(SIGNS)
         .purpose(CLIENT_AUTH)
@@ -76,7 +76,10 @@ pub(super) fn client_says(
     chain: &[Vec<u8>],
 ) -> Result<(), PeerRejected> {
     let verifier = expected.verifier("example.com").unwrap();
-    verifier.verify_certificate(&parts(chain)).map(drop)
+    verifier
+        .of_session()
+        .verify_certificate(&parts(chain))
+        .map(drop)
 }
 
 /// What a server says to these, and the name that it has the client by.
@@ -95,7 +98,7 @@ pub(super) fn server_says(
     Ok(endpoint.unwrap())
 }
 
-fn signed_by_root() -> ServerCertificate {
+pub(super) fn signed_by_root() -> ServerCertificate {
     ServerCertificate::signed_by(trusted()).unwrap()
 }
 
@@ -343,7 +346,10 @@ fn a_confined_authority_names_a_server_only_in_a_form_that_was_compared() {
         let says = |root: Certificate, chain: &[Vec<u8>]| {
             let expected = ServerCertificate::signed_by(root).unwrap();
             let verifier = expected.verifier(host).unwrap();
-            verifier.verify_certificate(&parts(chain)).map(drop)
+            verifier
+                .of_session()
+                .verify_certificate(&parts(chain))
+                .map(drop)
         };
         confined(&leaf, constraints, says).is_ok()
     };
@@ -499,7 +505,10 @@ fn an_authority_cannot_widen_what_the_one_above_it_may_sign() {
             first.signed_by("root", &P384),
         ];
         let verifier = signed_by_root().verifier(host).unwrap();
-        verifier.verify_certificate(&parts(&shown)).map(drop)
+        verifier
+            .of_session()
+            .verify_certificate(&parts(&shown))
+            .map(drop)
     };
     let address = (IP_ADDRESS, &[10, 0, 0, 1][..]);
     assert_eq!(
@@ -771,7 +780,10 @@ fn a_server_at_an_ip_address_that_is_known_by_its_key_has_that_or_its_sni_name()
         }
         let shown = named("", names, &SERVER).self_signed(&SERVER);
         let verifier = expected.verifier(host).unwrap();
-        verifier.verify_certificate(&[&shown]).map(drop)
+        verifier
+            .of_session()
+            .verify_certificate(&[&shown])
+            .map(drop)
     };
     let refused = Err(PeerRejected::CertificateUnknown);
     let address = (IP_ADDRESS, &[192, 0, 2, 1][..]);
@@ -794,7 +806,10 @@ fn a_confined_authority_names_a_server_with_a_known_key_only_in_a_form_that_was_
             let checks = CertificateChecks::new().with_authority(root).unwrap();
             let verifier = expected.unwrap().with_checks(checks);
             let verifier = verifier.verifier("a.factory.example").unwrap();
-            verifier.verify_certificate(&parts(chain)).map(drop)
+            verifier
+                .of_session()
+                .verify_certificate(&parts(chain))
+                .map(drop)
         })
     };
     assert_eq!(says(&[(DNS_NAME, b"a.factory.example")]), Ok(()));

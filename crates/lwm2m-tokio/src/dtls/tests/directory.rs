@@ -300,7 +300,7 @@ fn a_client_that_knows_the_certificate_takes_it_only_when_the_authority_may_sign
         let verifier = expected.clone().verifier("example.com").unwrap();
         let older = verifier.of_version(ProtocolVersion::V1_0);
         assert_eq!(
-            older.verify_certificate(&parts(&chain)),
+            older.of_session().verify_certificate(&parts(&chain)),
             Err(CertificateUnknown)
         );
         client_says(expected, &chain)

@@ -66,7 +66,7 @@ fn parts() -> Parts {
     }
 }
 
-fn keeping(proof: &Proof) -> Setup {
+pub(super) fn keeping(proof: &Proof) -> Setup {
     let options = ClientOptions {
         keeps_session: true,
         ..ClientOptions::default()
@@ -75,7 +75,7 @@ fn keeping(proof: &Proof) -> Setup {
 }
 
 /// A client that asks the server to go on with this session.
-fn again(from: &str, setup: &Setup, last: &Device, now: Instant) -> Device {
+pub(super) fn again(from: &str, setup: &Setup, last: &Device, now: Instant) -> Device {
     let last = last.session.kept();
     assert!(last.is_some(), "the client has kept nothing");
     Device::of(from, Session::client(setup, last.as_ref(), now).unwrap())

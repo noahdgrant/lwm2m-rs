@@ -1,6 +1,8 @@
 //! What a certificate has to be to be trusted.
 
 use std::{
+    cell::Cell,
+    collections::BTreeSet,
     fmt,
     panic::AssertUnwindSafe,
     sync::Arc,
@@ -18,11 +20,13 @@ use super::{
     Certificate, DtlsError, RawPublicKey,
     names::{self, Forms, ServerName},
     path::{self, Anchor, MAX_CHAIN, Peer},
+    revoked::{Name, Relied, RevokedCertificates},
 };
 
 type Clock = dyn Fn() -> Option<SystemTime> + Send + Sync;
 
-/// What certificates are checked with: the time, and the authorities that are trusted in any case.
+/// What certificates are checked with: the time, the authorities that are trusted in any case, and what was
+/// revoked.
 ///
 /// The time is that of the system, unless [`with_clock`](Self::with_clock) gives another. **Without a
 /// time no certificate is accepted**, as nobody could say whether it is expired (LwM2M Transport 1.1,
@@ -31,14 +35,16 @@ type Clock = dyn Fn() -> Option<SystemTime> + Send + Sync;
 pub struct CertificateChecks {
     authorities: Vec<Certificate>,
     clock: Arc<AssertUnwindSafe<Box<Clock>>>,
+    revoked: RevokedCertificates,
 }
 
 impl CertificateChecks {
-    /// With the time of the system, and no authorities.
+    /// With the time of the system, no authorities, and nothing that was revoked.
     pub fn new() -> Self {
         Self {
             authorities: Vec::new(),
             clock: Arc::new(AssertUnwindSafe(Box::new(|| Some(SystemTime::now())))),
+            revoked: RevokedCertificates::new(),
         }
     }
 
@@ -101,6 +107,21 @@ impl CertificateChecks {
         }
     }
 
+    /// Refuses the certificates in this list, which the application can change at any time (LwM2M Transport
+    /// 1.1.1, section 5.2.8.6, and RFC 7925, section 4.4.3). Without this nobody finds out that one was
+    /// revoked.
+    ///
+    /// It counts for each certificate that the other side shows, for an authority that is trusted here,
+    /// and for what an account has of its server, also when that is the whole certificate. What it does to a
+    /// client and its sessions is in the documentation of [`RevokedCertificates`].
+    ///
+    /// In [`DtlsCredentials::with_certificate_authorities`](crate::DtlsCredentials::with_certificate_authorities)
+    /// it only counts in handshakes, also in those that go on with an earlier session. A session that a client
+    /// has then goes on.
+    pub fn with_revoked(self, revoked: RevokedCertificates) -> Self {
+        Self { revoked, ..self }
+    }
+
     /// Since the Unix epoch. No certificate is valid without it.
     fn now(&self) -> Result<Duration, PeerRejected> {
         let now = (self.clock.0)().and_then(|now| now.duration_since(UNIX_EPOCH).ok());
@@ -116,26 +137,42 @@ impl CertificateChecks {
     pub(super) fn follow_client(&self, shown: &Shown) -> Result<(), PeerRejected> {
         let malformed = |_| PeerRejected::BadCertificate;
         let own = shown.own.read().map_err(malformed)?;
-        self.follow(shown, Peer::Client, |_, forms| {
+        self.follow(shown, &self.anchors(), Peer::Client, |_, forms| {
             known(names::endpoint_names_count(&own, forms))
         })
+        .map(drop)
     }
 
+    /// Whether nothing that a peer has shown was revoked. It can be there and not be needed.
+    pub(super) fn refuse_revoked(&self, shown: &Shown) -> Result<(), PeerRejected> {
+        self.revoked.refuse(&shown.names)
+    }
+
+    fn anchors(&self) -> Vec<Anchor<'_>> {
+        self.authorities.iter().map(Anchor::Authority).collect()
+    }
+
+    /// Gives what it has relied on beside what was shown.
     fn follow(
         &self,
         shown: &Shown,
+        anchors: &[Anchor<'_>],
         peer: Peer,
         accept: impl Fn(&[&Certificate], Forms) -> Result<(), PeerRejected>,
-    ) -> Result<(), PeerRejected> {
-        let anchors: Vec<_> = self.authorities.iter().map(Anchor::Authority).collect();
-        path::follow(
-            &shown.own,
-            &shown.others,
-            &anchors,
-            peer,
-            self.now()?,
-            accept,
-        )
+    ) -> Result<BTreeSet<Name>, PeerRejected> {
+        let relied = Cell::new(BTreeSet::new());
+        let accept = |through: &[&Certificate], forms| {
+            // The last one may not have been shown.
+            let names = through.last().map(|last| Name::all_of(last.as_der()));
+            let names = names.into_iter().flatten().collect();
+            self.revoked.refuse(&names)?;
+            accept(through, forms)?;
+            relied.set(names);
+            Ok(())
+        };
+        let (own, others) = (&shown.own, &shown.others);
+        path::follow(own, others, anchors, peer, self.now()?, accept)?;
+        Ok(relied.into_inner())
     }
 }
 
@@ -153,6 +190,7 @@ impl fmt::Debug for CertificateChecks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CertificateChecks")
             .field("authorities", &self.authorities)
+            .field("revoked", &self.revoked)
             .finish_non_exhaustive()
     }
 }
@@ -168,6 +206,8 @@ fn of_authority(certificate: Certificate) -> Result<Certificate, DtlsError> {
 pub struct Shown {
     pub own: Certificate,
     others: Vec<Certificate>,
+    /// What tells each of them from others, also of those that cannot be used here.
+    names: BTreeSet<Name>,
 }
 
 impl Shown {
@@ -179,12 +219,13 @@ impl Shown {
             return Err(PeerRejected::CertificateUnknown);
         }
         let own = Certificate::new(*own).map_err(|_| PeerRejected::BadCertificate)?;
+        let names = chain.iter().copied().flat_map(Name::all_of).collect();
         // One that cannot be used here may still be there for others.
         let others = others.iter();
         let others = others
             .filter_map(|der| Certificate::new(*der).ok())
             .collect();
-        Ok(Self { own, others })
+        Ok(Self { own, others, names })
     }
 }
 
@@ -339,7 +380,8 @@ impl ServerCertificate {
         }
     }
 
-    /// The time, and for the two usages that need them the authorities that are trusted in any case.
+    /// The time, what was revoked, and for the two usages that need them the authorities that are trusted
+    /// in any case.
     pub fn with_checks(self, checks: CertificateChecks) -> Self {
         Self { checks, ..self }
     }
@@ -381,7 +423,8 @@ pub struct Verifier {
 }
 
 impl Verifier {
-    /// Whether the other one expects the same of a server. The clocks are not compared.
+    /// Whether the other one expects the same of a server. The clocks are not compared, nor what was
+    /// revoked.
     pub fn is_same(&self, other: &Self) -> bool {
         let of = |it: &Self| {
             let ServerCertificate {
@@ -424,18 +467,33 @@ impl Verifier {
         }
     }
 
+    pub fn revoked(&self) -> &RevokedCertificates {
+        &self.expected.checks.revoked
+    }
+
     /// The name to ask the server for (RFC 6066, section 3).
     pub fn name_to_ask_for(&self) -> Option<&str> {
         self.name.to_ask_for()
     }
 
-    pub fn check(&self, shown: &Shown) -> Result<(), PeerRejected> {
+    /// What decides in one handshake, and what its session then relies on.
+    pub fn of_session(self) -> Deciding {
+        let relied = Relied::new(self.expected.checks.revoked.clone());
+        Deciding {
+            verifier: self,
+            relied,
+        }
+    }
+
+    /// Gives all that this relies on.
+    fn check(&self, shown: &Shown) -> Result<BTreeSet<Name>, PeerRejected> {
         let ServerCertificate {
             usage,
             stored,
             checks,
             ..
         } = &self.expected;
+        checks.refuse_revoked(shown)?;
         let is_known = || known(stored.is_of(&shown.own));
         let has_name = |forms| {
             let own = shown.own.read().map_err(|_| PeerRejected::BadCertificate)?;
@@ -451,16 +509,16 @@ impl Verifier {
                 has_name(forms)
             }
         };
-        match usage {
+        let mut relied = match usage {
             CertificateUsage::CaConstraint => {
-                checks.follow(shown, Peer::Server, |through, forms| {
+                checks.follow(shown, &checks.anchors(), Peer::Server, |through, forms| {
                     known(through.iter().any(|authority| stored.is_of(authority)))?;
                     has_name(forms)
                 })
             }
             CertificateUsage::ServiceCertificateConstraint => {
                 is_known()?;
-                checks.follow(shown, Peer::Server, |_, forms| {
+                checks.follow(shown, &checks.anchors(), Peer::Server, |_, forms| {
                     is_certificate_or_has_name(forms)
                 })
             }
@@ -475,28 +533,44 @@ impl Verifier {
                         known.map(Anchor::Authority).collect()
                     }
                 };
-                let now = checks.now()?;
+                // Of this authority nothing else is known.
+                let key = match stored {
+                    Stored::PublicKey(key) => Some(Name::of_key(key.as_der())),
+                    _ => None,
+                };
+                let key = key.into_iter().collect();
+                checks.revoked.refuse(&key)?;
                 let accept = |_: &[&Certificate], forms| has_name(forms);
-                path::follow(
-                    &shown.own,
-                    &shown.others,
-                    &anchors,
-                    Peer::Server,
-                    now,
-                    accept,
-                )
+                let relied = checks.follow(shown, &anchors, Peer::Server, accept);
+                relied.map(|relied| &relied | &key)
             }
             CertificateUsage::DomainIssuedCertificate => {
                 is_known()?;
                 checks.is_valid(&shown.own)?;
-                is_certificate_or_has_name(Forms::ALL)
+                is_certificate_or_has_name(Forms::ALL).map(|()| BTreeSet::new())
             }
             _ => Err(PeerRejected::CertificateUnknown),
-        }
+        }?;
+        relied.extend(shown.names.iter().cloned());
+        Ok(relied)
     }
 }
 
-impl PeerVerifier for Verifier {
+/// A [`Verifier`] in one handshake.
+pub struct Deciding {
+    verifier: Verifier,
+    pub relied: Relied,
+}
+
+impl Deciding {
+    pub fn check(&self, shown: &Shown) -> Result<(), PeerRejected> {
+        let relied = self.verifier.check(shown)?;
+        self.relied.set(relied);
+        Ok(())
+    }
+}
+
+impl PeerVerifier for Deciding {
     fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
         self.check(&Shown::read(chain)?).map(|()| None)
     }

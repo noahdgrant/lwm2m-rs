@@ -18,6 +18,7 @@ use lwm2m_core::dtls::MaxFragmentLength;
 use super::{
     Certificate, CertificateKeyPair, PreSharedKey, RawKeyPair,
     credentials::{Claim, Identity},
+    revoked::Relied,
     trust::{Stored, Verifier},
 };
 use crate::Alert;
@@ -77,6 +78,8 @@ pub struct Setup {
     own: Option<(Own, Arc<dyn PeerVerifier>)>,
     /// What a client asks its server for. With only pre-shared keys the configuration has it.
     server_name: Option<String>,
+    /// What a session relies on, if that can be revoked. Such a setup is for one session.
+    pub relied: Option<Relied>,
 }
 
 /// How a client and its server prove who they are. It is one way and no other: with a pre-shared key
@@ -184,6 +187,7 @@ impl Setup {
             config: config.map(Arc::new),
             own,
             server_name: None,
+            relied: None,
         }
     }
 
@@ -240,8 +244,10 @@ impl Setup {
                     let cached = CachedCertificate::x509(&[certificate.as_der()]);
                     config = config.cached_certificates(&[cached]);
                 }
+                let server = server.of_session();
                 Self {
                     server_name,
+                    relied: Some(server.relied.clone()),
                     ..Self::new(config, Some((own, Arc::new(server))))
                 }
             }
@@ -342,6 +348,7 @@ pub struct Session {
     pub is_worn: bool,
     /// When to call [`Self::handle_timeout`].
     pub timeout: Instant,
+    relied: Option<Relied>,
 }
 
 impl Session {
@@ -351,6 +358,7 @@ impl Session {
             shown: None,
             is_worn: false,
             timeout: now,
+            relied: None,
         }
     }
 
@@ -364,9 +372,11 @@ impl Session {
         let mut dtls = setup.make(now)?;
         dtls.set_active(true);
         if let Some(last) = last {
+            // The verifier is asked again about what the server has shown then.
             dtls.resume(last);
         }
         let mut session = Self::new(dtls, now);
+        session.relied.clone_from(&setup.relied);
         let output = session.handle_timeout(now);
         Ok((session, output))
     }
@@ -378,6 +388,7 @@ impl Session {
         now: Instant,
     ) -> Result<(Self, Output), Error> {
         let mut session = Self::new(setup.make(now)?, now);
+        session.relied.clone_from(&setup.relied);
         let result = session.dtls.handle_client_hello(hello, now);
         let output = session.after(result);
         Ok((session, output))
@@ -403,6 +414,16 @@ impl Session {
     /// What the next client can go on with, if the server lets it.
     pub fn kept(&self) -> Option<dtls::Session> {
         self.dtls.session()
+    }
+
+    /// The certificates that it relies on, if it does on any that can be revoked.
+    pub fn relied(&self) -> Option<&Relied> {
+        self.relied.as_ref()
+    }
+
+    /// Whether one of those was revoked since.
+    pub fn is_revoked(&self) -> bool {
+        self.relied.as_ref().is_some_and(Relied::is_revoked)
     }
 
     /// The most that a record carries, if the two have agreed on that.
@@ -536,7 +557,7 @@ pub fn io_error(error: Error) -> io::Error {
 }
 
 /// Why whoever has started a handshake does not go on with the other side.
-fn refused(reason: PeerRejected) -> &'static str {
+pub fn refused(reason: PeerRejected) -> &'static str {
     match reason {
         PeerRejected::BadCertificate => "a certificate of the other side is malformed or forged",
         PeerRejected::UnsupportedCertificate => {
@@ -545,6 +566,7 @@ fn refused(reason: PeerRejected) -> &'static str {
         PeerRejected::CertificateExpired => {
             "a certificate of the other side is expired or not valid yet, or the time is not known"
         }
+        PeerRejected::CertificateRevoked => "a certificate of the other side was revoked",
         PeerRejected::UnknownCa => {
             "no authority that is trusted has signed the certificate of the other side"
         }

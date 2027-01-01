@@ -12,7 +12,8 @@ use tokio::{
 };
 
 use super::{
-    DtlsConnector, DtlsPeer,
+    DtlsConnector, DtlsPeer, RevokedCertificates,
+    revoked::or_never,
     session::MAX_DATAGRAM,
     sessions::{Sessions, network},
 };
@@ -111,6 +112,10 @@ impl DtlsListener {
     /// called again.
     pub(crate) async fn next(&mut self, is_open: bool, buffer: &mut [u8]) -> Arrived {
         loop {
+            // What changes from here on is not missed.
+            let revoked = self.account.as_ref().and_then(DtlsConnector::revoked);
+            let changed = revoked.map(RevokedCertificates::changed);
+            self.sessions.end_revoked();
             self.flush().await;
             if let Some((from, data)) = self.sessions.poll_received() {
                 let is_new = self.session.as_ref() != Some(&from);
@@ -154,6 +159,7 @@ impl DtlsListener {
                     }
                 }
                 () = timeout => {}
+                () = or_never(changed) => {}
             }
             // Also when datagrams come without a break.
             self.sessions.handle_timeout(Instant::now().into_std());
@@ -254,12 +260,14 @@ impl Pace {
 
 #[cfg(test)]
 mod tests {
-    use tokio::net::UdpSocket;
+    use tokio::{net::UdpSocket, time::timeout};
 
     use super::*;
     use crate::{
-        PreSharedKey,
+        Certificate, CertificateChecks, CertificateKeyPair, DtlsConfig, DtlsCredentials,
+        DtlsDevice, DtlsServer, PreSharedKey, RevokedCertificate, ServerCertificate,
         dtls::session::{ClientOptions, Proof, Session, Setup},
+        keys::{DEVICE, Keys, SERVER, Template},
     };
 
     /// Whether a handshake begins with a new client that has sent back its cookie.
@@ -305,6 +313,53 @@ mod tests {
             listener.begin(None);
         }
         assert!(!begins(&mut listener, true).await);
+    }
+
+    /// LwM2M Transport 1.1.1, section 5.2.8.6. Nobody sends anything, and no time goes by.
+    #[tokio::test]
+    async fn a_session_ends_as_soon_as_the_certificate_of_the_server_is_revoked() {
+        let certificate = |keys: &Keys| {
+            let der = Template::new("device", keys).self_signed(keys);
+            Certificate::new(der).unwrap()
+        };
+        let own = |keys: &Keys| CertificateKeyPair::new(certificate(keys), keys.private()).unwrap();
+        let list = RevokedCertificates::new();
+        let account = || {
+            let checks = CertificateChecks::new().with_revoked(list.clone());
+            let expected = ServerCertificate::exactly(certificate(&SERVER)).with_checks(checks);
+            DtlsConnector::with_certificate("127.0.0.1:5684", own(&DEVICE), expected).unwrap()
+        };
+        let credentials =
+            DtlsCredentials::new().with_certificates(own(&SERVER), |_| Some("device".to_owned()));
+        let config = DtlsConfig::default();
+        let server = DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, config);
+        let mut server = server.await.unwrap();
+        let mut listener = DtlsListener::bind("127.0.0.1:0").await.unwrap();
+        let device = DtlsDevice::with_certificate(listener.local_addr().unwrap(), "device");
+        let handle = server.handle();
+        let (mut buffer, mut other) = ([0; 100], [0; 100]);
+        let peer = tokio::select! {
+            peer = handle.connect(device) => peer.unwrap(),
+            received = server.receive(&mut buffer) => panic!("{received:?}"),
+            () = async {
+                loop {
+                    let arrived = listener.next(true, &mut other).await;
+                    assert!(matches!(arrived, Arrived::Handshake));
+                    listener.begin(Some(account()));
+                }
+            } => unreachable!("it goes on"),
+        };
+        server.send(&peer, b"hello").await.unwrap();
+        let arrived = listener.next(true, &mut buffer).await;
+        assert!(matches!(arrived, Arrived::Datagram { length: 5, .. }));
+
+        let revoke = async {
+            tokio::task::yield_now().await;
+            list.add(RevokedCertificate::of(&certificate(&SERVER)).unwrap());
+        };
+        let ended = timeout(Duration::from_secs(20), listener.next(true, &mut buffer));
+        let (arrived, ()) = tokio::join!(ended, revoke);
+        assert!(matches!(arrived, Ok(Arrived::Ended)));
     }
 
     #[test]

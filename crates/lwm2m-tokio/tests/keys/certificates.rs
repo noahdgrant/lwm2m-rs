@@ -51,6 +51,7 @@ pub const ECDSA_SHA512: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 4];
 /// What a certificate says before it is signed.
 #[derive(Clone)]
 pub struct Template {
+    serial_number: u8,
     /// In DER.
     subject: Vec<u8>,
     public_key: Vec<u8>,
@@ -64,6 +65,7 @@ impl Template {
     /// Of an endpoint with this Common Name, or with one for each line. It has no extensions.
     pub fn new(subject: &str, keys: &Keys) -> Self {
         Self {
+            serial_number: 1,
             subject: name(subject),
             public_key: keys.public(),
             from: "20200101000000Z",
@@ -80,6 +82,14 @@ impl Template {
     /// With this public key, in DER.
     pub fn with_public_key(self, public_key: Vec<u8>) -> Self {
         Self { public_key, ..self }
+    }
+
+    /// With this serial number, which is 1 without it.
+    pub fn numbered(self, serial_number: u8) -> Self {
+        Self {
+            serial_number,
+            ..self
+        }
     }
 
     /// With this name, which [`directory_name`] makes.
@@ -145,7 +155,7 @@ impl Template {
             &[
                 // Version 3.
                 &tlv(0xA0, &[&tlv(INTEGER, &[&[2]])]),
-                &tlv(INTEGER, &[&[1]]),
+                &tlv(INTEGER, &[&[self.serial_number]]),
                 &algorithm,
                 issuer,
                 &tlv(SEQUENCE, &[&time(self.from), &time(self.to)]),
@@ -265,7 +275,7 @@ pub fn tlv(tag: u8, contents: &[&[u8]]) -> Vec<u8> {
 }
 
 /// A name with only a Common Name, or with one for each line.
-fn name(common_names: &str) -> Vec<u8> {
+pub fn name(common_names: &str) -> Vec<u8> {
     let parts: Vec<_> = (common_names.lines())
         .map(|name| [(COMMON_NAME, UTF8_STRING, name.as_bytes())])
         .collect();

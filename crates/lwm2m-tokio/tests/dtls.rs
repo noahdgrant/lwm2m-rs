@@ -2,6 +2,7 @@
 #![cfg(feature = "dtls")]
 
 use std::{
+    io::ErrorKind,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -28,9 +29,10 @@ use lwm2m_tokio::{
     CertificateKeyPair, Client, ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector,
     DtlsCredentials, DtlsError, DtlsIdentity, DtlsPeer, DtlsServer, DtlsSession, DtlsSessionStore,
     Endpoint, EndpointEvent, MaxFragmentLength, Notification, PreSharedKey, RawKeyPair,
-    RawPublicKey, Server, ServerCertificate, ServerError, ServerTransport,
-    default_bootstrap_config, default_client_config,
+    RawPublicKey, RevokedCertificate, RevokedCertificates, Server, ServerCertificate, ServerError,
+    ServerTransport, default_bootstrap_config, default_client_config,
 };
+use sha2::{Digest, Sha256};
 use tokio::{
     net::UdpSocket,
     sync::{broadcast::Receiver as Events, mpsc},
@@ -737,6 +739,90 @@ async fn a_connector_takes_over_the_session_of_an_earlier_one_for_the_same_serve
         connect(&next).await;
         assert_eq!(kept.full_handshakes(), full_handshakes, "{address}");
     }
+}
+
+/// A client that leads its server to the authority, and the list that it goes by.
+fn with_list(server: SocketAddr) -> (DtlsConnector, RevokedCertificates) {
+    let revoked = RevokedCertificates::new();
+    let checks = CertificateChecks::new().with_revoked(revoked.clone());
+    let expected = ServerCertificate::signed_by(authority()).unwrap();
+    let expected = expected.with_server_name("lwm2m.example.com");
+    let expected = expected.with_checks(checks);
+    let own = signed("device", &DEVICE);
+    let connector = DtlsConnector::with_certificate(&server.to_string(), own, expected);
+    (connector.unwrap(), revoked)
+}
+
+fn revoked_server() -> RevokedCertificate {
+    let own = signed("lwm2m.example.com", &SERVER);
+    RevokedCertificate::with_public_key(
+        Sha256::digest(own.certificate().public_key().as_der()).into(),
+    )
+}
+
+/// LwM2M Transport 1.1.1, section 5.2.8.6.
+#[tokio::test]
+async fn a_connection_ends_when_the_certificate_of_its_server_is_revoked_and_no_other_is_made() {
+    let (_server, mut events, address) = serve(bind_with_authority().await).await;
+    let (connector, revoked) = with_list(address);
+    let connect = async || {
+        let connecting = connector.connect(ProtocolVersion::V1_1);
+        timeout(SOON, connecting).await.unwrap()
+    };
+    let mut buffer = [0; 100];
+    for is_waiting in [true, false] {
+        // The second goes on with the session of the first connection after that was revoked.
+        let mut connection = connect().await.unwrap();
+        assert!(!connection.is_resumed());
+        let revoke = async {
+            tokio::task::yield_now().await;
+            revoked.add(revoked_server());
+        };
+        let error = if is_waiting {
+            let receive = timeout(SOON, connection.receive(&mut buffer));
+            tokio::join!(receive, revoke).0.unwrap().unwrap_err()
+        } else {
+            revoke.await;
+            let error = connection.send(b"hello").await.unwrap_err();
+            let next = connection.receive_or_alert(&mut buffer).await.unwrap_err();
+            assert_eq!(next.kind(), error.kind());
+            error
+        };
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("revoked"), "{error}");
+        let error = connect().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("revoked"), "{error}");
+        revoked.replace([]);
+    }
+    assert!(events.try_recv().is_err());
+}
+
+/// The client goes on trying as after any handshake that failed, and is there again once it may.
+#[tokio::test]
+async fn a_registration_ends_when_the_certificate_of_the_server_is_revoked() {
+    let (_server, mut registered, address) = serve(bind_with_authority().await).await;
+    let (connector, revoked) = with_list(address);
+    let (client, mut events) = start_with(connector, Register::new("device", 300)).await;
+    self::registered(&mut events).await;
+    let event = registered.recv().await.unwrap();
+    assert!(matches!(event, Event::Registered { .. }), "{event:?}");
+
+    revoked.add(revoked_server());
+    // First the session, and then the handshake of the next.
+    let mut ended = 0;
+    while ended < 2 {
+        let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+        if let ClientEvent::Disconnected(error) = event {
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("revoked"), "{error}");
+            ended += 1;
+        }
+    }
+    assert!(!client.is_registered().await.unwrap());
+    revoked.replace([]);
+    client.register().await.unwrap();
+    self::registered(&mut events).await;
 }
 
 /// What a connector was asked to forget: when, and when there is something to forget next.

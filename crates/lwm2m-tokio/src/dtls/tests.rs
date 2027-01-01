@@ -35,6 +35,7 @@ mod little_memory;
 mod names;
 mod raw_public_keys;
 mod resumption;
+mod revoked;
 mod server_name;
 mod with_alert;
 mod without_patch;

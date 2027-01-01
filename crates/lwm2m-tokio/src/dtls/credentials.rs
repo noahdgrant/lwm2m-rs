@@ -8,8 +8,9 @@ use super::{
     Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
     names::{Forms, ServerName},
     raw::Hex,
+    revoked::Relied,
     store::{DtlsSessionStore, Given},
-    trust::{Shown, Verifier},
+    trust::{Deciding, Shown, Verifier},
 };
 
 type FindKey = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
@@ -61,7 +62,7 @@ pub struct Owners {
     /// Those that lead to an authority.
     signed: AssertUnwindSafe<Option<(CertificateChecks, Box<FindOwner>)>>,
     /// The one there is, for a device that lets its bootstrap server connect to it.
-    pub(super) server: Option<Verifier>,
+    server: Option<Deciding>,
 }
 
 impl DtlsCredentials {
@@ -151,8 +152,9 @@ impl DtlsCredentials {
     /// `endpoints` gives the endpoint name of the client with this certificate. It is only asked once
     /// the certificate has been followed to the authority, so it can go by what is in it:
     /// [`Certificate::endpoint_name`] is the name that it says. `None` refuses the client. That is
-    /// also how to refuse one that has been revoked: nothing here asks the authority whether it still
-    /// stands by a certificate.
+    /// also how to refuse one that has been revoked, beside [`CertificateChecks::with_revoked`]: nothing here
+    /// asks the authority whether it still stands by a certificate. Both count from the next handshake of the
+    /// client on.
     ///
     /// ```
     /// use lwm2m_tokio::{Certificate, CertificateChecks, CertificateKeyPair, DtlsCredentials, DtlsError};
@@ -191,14 +193,15 @@ impl DtlsCredentials {
         }
     }
 
-    /// Takes the one server that a device knows, when that is the one that connects.
+    /// Takes the one server that a device knows, when that is the one that connects. It is for one
+    /// handshake.
     pub(super) fn with_server_certificate(
         mut self,
         own: CertificateKeyPair,
         server: Verifier,
     ) -> Self {
         self.certificate = Some(own);
-        self.owners.server = Some(server);
+        self.owners.server = Some(server.of_session());
         self
     }
 
@@ -353,6 +356,11 @@ impl Clients {
         }
     }
 
+    /// What the session of a device with its server relies on.
+    pub fn relied(&self) -> Option<&Relied> {
+        self.owners.server.as_ref().map(|server| &server.relied)
+    }
+
     /// The key of this identity.
     pub fn find_key(&self, identity: &[u8]) -> Option<PreSharedKey> {
         if !(1..=MAX_IDENTITY).contains(&identity.len()) {
@@ -369,6 +377,9 @@ impl Owners {
             return server.check(shown).map(|()| String::new());
         }
         let signed = self.signed.as_ref();
+        if let Some((checks, _)) = signed {
+            checks.refuse_revoked(shown)?;
+        }
         let known = self.known.as_ref();
         if let Some(endpoint) = known.and_then(|known| known(&shown.own)) {
             match signed {

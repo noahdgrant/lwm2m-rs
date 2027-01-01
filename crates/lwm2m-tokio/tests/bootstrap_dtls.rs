@@ -31,12 +31,13 @@ use lwm2m_server::{
     bootstrap::{Access, Account, Config, Configuration, Event, StartError},
 };
 use lwm2m_tokio::{
-    AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapHandle,
-    BootstrapServer, BootstrapStartError, Bootstrapped, Certificate, CertificateChecks,
-    CertificateKeyPair, CertificateUsage, Client, ClientEvent, Connection, Connector, DtlsConfig,
-    DtlsCredentials, DtlsDevice, DtlsHandle, DtlsIdentity, DtlsListener, DtlsPeer, DtlsServer,
-    Endpoint, EndpointEvent, EndpointIsIdentity, MaxFragmentLength, PreSharedKey, RawKeyPair,
-    RawPublicKey, Server, default_bootstrap_config, default_client_config,
+    AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapEvent,
+    BootstrapHandle, BootstrapServer, BootstrapStartError, Bootstrapped, Certificate,
+    CertificateChecks, CertificateKeyPair, CertificateUsage, Client, ClientEvent, Connection,
+    Connector, DtlsConfig, DtlsCredentials, DtlsDevice, DtlsHandle, DtlsIdentity, DtlsListener,
+    DtlsPeer, DtlsServer, Endpoint, EndpointEvent, EndpointIsIdentity, MaxFragmentLength,
+    PreSharedKey, RawKeyPair, RawPublicKey, RevokedCertificate, RevokedCertificates, Server,
+    UnsupportedAccount, default_bootstrap_config, default_client_config,
 };
 use tokio::{
     net::UdpSocket,
@@ -1155,6 +1156,113 @@ async fn an_endpoint_gets_a_new_session_when_a_bootstrap_changes_the_key_of_a_se
     has_registered(&mut registered).await;
 }
 
+/// What names this certificate in a list of its authority.
+fn revoked(der: Vec<u8>) -> RevokedCertificate {
+    RevokedCertificate::of(&Certificate::new(der).unwrap()).unwrap()
+}
+
+/// LwM2M Transport 1.1.1, section 5.2.8.6: the device gets other credentials from its bootstrap server, as when
+/// it cannot reach a server for another reason.
+#[tokio::test]
+async fn an_endpoint_whose_server_has_a_revoked_certificate_bootstraps() {
+    let (transport, old) = bind_for_all(&SERVER, &DEVICE).await;
+    let (old_server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registered = old_server.events().unwrap();
+    tokio::spawn(driver.run());
+    let (transport, new) = bind(MANAGEMENT).await;
+    let (new_server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registered_anew = new_server.events().unwrap();
+    tokio::spawn(driver.run());
+    let (bootstrap_server, _events) = serve(new, EndpointIsIdentity).await;
+
+    let mut objects = objects(bootstrap_server, credentials(BOOTSTRAP, "device"));
+    let uri = format!("coaps://{old}");
+    let account = SecurityAccount::server(7, uri, certified_credentials(&DEVICE, &SERVER));
+    objects.0.accounts.insert(1, account);
+    objects.1 = ServerObject::new(7, 300);
+    // One attempt, and then it asks the bootstrap server.
+    let server = objects.1.accounts.get_mut(&0).unwrap();
+    server.retry_count = Some(1);
+    server.sequence_count = Some(1);
+    let list = RevokedCertificates::new();
+    let checks = CertificateChecks::new().with_revoked(list.clone());
+    let connect = move |objects: &Objects, instance| {
+        AccountConnector::with_checks(&objects.0.accounts[&instance], &checks)
+    };
+    let parameters = Register::new("device", 300);
+    let config = EndpointConfig::default();
+    let (endpoint, driver) = Endpoint::new(connect, parameters, objects, config).unwrap();
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    has_registered(&mut registered).await;
+    let said = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    let EndpointEvent::Endpoint(EndpointSaid::Server { event, .. }) = said else {
+        panic!("{said:?}");
+    };
+    assert_eq!(event, ClientSaid::Registered);
+
+    list.add(revoked(certificate(&SERVER)));
+    let mut ended = 0;
+    while ended < 2 {
+        let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+        if let EndpointEvent::Disconnected { error, .. } = event {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            ended += 1;
+        }
+    }
+    // The Register that waits for a connection has a minute and a half.
+    tokio::time::pause();
+    let event = registered_anew.recv().await.unwrap();
+    assert!(matches!(event, ServerEvent::Registered { .. }), "{event:?}");
+}
+
+/// The specification has no way back from that (LwM2M Transport 1.1.1, section 5.2.8.6), so the device only has to
+/// keep out of it.
+#[tokio::test]
+async fn a_bootstrap_ends_when_the_certificate_of_its_server_is_revoked() {
+    let list = RevokedCertificates::new();
+    let (transport, address) = bind_for_all(&SERVER, &DEVICE).await;
+    // It is revoked as the device waits for its configuration.
+    let revoke = list.clone();
+    let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
+        revoke.add(revoked(certificate(&SERVER)));
+        let account = credentials(MANAGEMENT, "device");
+        let account = Account::new(7, format!("coaps://{}", anywhere()), account);
+        Ok(Configuration::new().delete(Path::Root).server(&account))
+    };
+    let server = BootstrapServer::new(transport, Config::default(), provider);
+    tokio::spawn(server.run());
+
+    let mut objects = objects(address, certified_credentials(&DEVICE, &SERVER));
+    let before = objects.0.clone();
+    let checks = CertificateChecks::new().with_revoked(list.clone());
+    let connector = AccountConnector::with_checks(&objects.0.accounts[&0], &checks).unwrap();
+    let mut config = default_bootstrap_config();
+    config.retry.count = 2;
+    config.retry.timer = Duration::from_millis(1);
+    config.retry.sequence_count = 1;
+    let request = BootstrapRequest::new("device");
+    let bootstrap = Bootstrap::with_config(connector, request, config).unwrap();
+    let mut events = bootstrap.events();
+    let heard = async {
+        for _ in 0..2 {
+            loop {
+                let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+                if let BootstrapEvent::Disconnected(error) = event {
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+                    break;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        done = bootstrap.run(&mut objects) => panic!("{done:?}"),
+        () = heard => {}
+    }
+    assert_eq!(objects.0, before);
+}
+
 /// The alert ends the handshake (LwM2M Transport 1.1, section 5.2.9).
 #[tokio::test(start_paused = true)]
 async fn a_device_whose_server_does_not_know_its_key_gets_another_from_the_bootstrap_server() {
@@ -1316,12 +1424,23 @@ async fn waiting_as(
     credentials: Credentials,
     listens: bool,
 ) -> (Endpoint<Objects>, SocketAddr) {
+    let connect =
+        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]);
+    waiting_with(connect, parameters, bootstrap_server, credentials, listens).await
+}
+
+/// The same with connectors that this makes.
+async fn waiting_with(
+    connect: impl Fn(&Objects, u16) -> Result<AccountConnector, UnsupportedAccount> + Send + 'static,
+    parameters: Register,
+    bootstrap_server: SocketAddr,
+    credentials: Credentials,
+    listens: bool,
+) -> (Endpoint<Objects>, SocketAddr) {
     let mut config = EndpointConfig::default();
     config.listen = listens;
     let mut objects = objects(bootstrap_server, credentials);
     objects.0.accounts.get_mut(&0).unwrap().hold_off = Some(100_000);
-    let connect =
-        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]);
     let (endpoint, driver) = Endpoint::new(connect, parameters, objects, config).unwrap();
     let listener = DtlsListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1530,6 +1649,37 @@ async fn a_session_ends_with_the_account_that_it_was_made_for() {
             endpoint.with_objects(change).await.unwrap();
             is_shut_out(&mut servers, &peer).await;
         }
+    }
+}
+
+/// LwM2M Transport 1.1.1, section 5.2.8.6, when the bootstrap server is the one that connects.
+#[tokio::test]
+async fn a_bootstrap_server_whose_certificate_is_revoked_cannot_connect_to_a_device() {
+    for has_said_something in [false, true] {
+        let mut servers = Servers::new().await;
+        let list = RevokedCertificates::new();
+        let checks = CertificateChecks::new().with_revoked(list.clone());
+        let connect = move |objects: &Objects, instance| {
+            AccountConnector::with_checks(&objects.0.accounts[&instance], &checks)
+        };
+        let key = certified_credentials(&DEVICE, &SERVER);
+        let parameters = Register::new("device", 300);
+        let (_endpoint, device) =
+            waiting_with(connect, parameters, servers.address, key, true).await;
+        let called = DtlsDevice::with_certificate(device, "device");
+        let peer = servers.dtls.connect(called.clone()).await.unwrap();
+        if has_said_something {
+            servers.start(&peer).await;
+        }
+        list.add(revoked(certificate(&SERVER)));
+        is_shut_out(&mut servers, &peer).await;
+        // What tells the server why is not encrypted, so that it goes on for the time of a handshake.
+        tokio::time::pause();
+        does_not_connect(&servers.dtls, called.clone()).await;
+        tokio::time::resume();
+        list.replace([]);
+        let next = timeout(SOON, servers.dtls.connect(called)).await;
+        next.unwrap().unwrap();
     }
 }
 
