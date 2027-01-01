@@ -561,6 +561,37 @@ fn a_client_that_acknowledges_and_does_not_respond_gets_a_byte_a_second() {
     assert!(bytes > 50, "{bytes}");
 }
 
+/// What a client gets in an hour, in bytes, that acknowledges each request and responds to none. It asks
+/// for a bootstrap in a new session each minute.
+fn bytes_over_sessions(mut server: TestServer) -> usize {
+    let mut bytes = 0;
+    for minute in 0..60 {
+        let now = START + Duration::from_secs(u64::from(minute) * 60);
+        server.handle_timeout(now);
+        let mut peer = Peer::new(100 + minute);
+        let (_, mut asked) = peer.bootstrap(&mut server, &["ep=large"], now);
+        while let Some(packet) = asked.take() {
+            bytes += packet.to_bytes().unwrap().len();
+            peer.transfers.acknowledge(&packet);
+            peer.exchange(&mut server, now);
+        }
+        events(&mut server);
+    }
+    bytes
+}
+
+#[test]
+fn a_client_that_does_not_respond_gets_a_byte_a_second_over_all_its_sessions() {
+    // RFC 7252, section 4.7. What is outstanding ends with the session (section 9.1.1), but not that.
+    let mut one = server();
+    one.set_identity(|_| Some(b"dev".to_vec()));
+    let bytes = bytes_over_sessions(one);
+    assert!(bytes > 900 && bytes <= 3600 + 247 + 1100, "{bytes}");
+    // Without an identity each session is a client of its own.
+    let bytes = bytes_over_sessions(server());
+    assert!(bytes > 50_000, "{bytes}");
+}
+
 #[test]
 fn a_client_that_does_not_respond_is_remembered_until_the_next_request_may_go() {
     // RFC 7252, section 4.7.

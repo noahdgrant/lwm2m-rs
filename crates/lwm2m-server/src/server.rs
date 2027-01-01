@@ -28,6 +28,7 @@ use crate::{
     Request, RequestError, RequestId,
     observation::{Observation, Observations},
     pending::{Pending, Requests, Stage},
+    probed::{FindIdentity, Probed},
     registry::Registry,
     request::succeeded,
     well_known_type,
@@ -67,7 +68,8 @@ pub struct Config {
     /// transmissions of an Update can take. The client of this project leaves that time by itself.
     pub grace: Duration,
     /// How many clients can be registered. Past it a new one is answered 5.03, and those that
-    /// are registered stay.
+    /// are registered stay. As many that do not respond are remembered over their sessions
+    /// ([`Server::set_identity`]).
     pub max_registrations: usize,
     /// How many addresses with no registration are remembered, at least 1. When a new address
     /// comes past it, the one that was sent nothing for longest is forgotten. Until then there may be
@@ -279,6 +281,8 @@ pub enum Event<A> {
 /// What is known of an address.
 struct Peer {
     transfers: Transfers,
+    /// What it has proved to be: see [`Server::set_identity`].
+    identity: Option<Vec<u8>>,
     /// The Echo values that were sent there.
     fresh: Fresh,
     /// The registrations that have this address. The last is the one that was made or updated
@@ -536,6 +540,8 @@ pub struct Server<A, R, P> {
     /// [`Config::max_observations`] at most.
     stopped: BTreeMap<RegistrationId, VecDeque<(Vec<u8>, blockwise::Observation)>>,
     model: Box<dyn Fn(u16, u16) -> Option<ValueType> + Send + Sync>,
+    identity: FindIdentity<A>,
+    probed: Probed,
     /// The peers that may have something to send.
     ready: VecDeque<A>,
     events: VecDeque<Event<A>>,
@@ -560,6 +566,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             observations: Observations::default(),
             stopped: BTreeMap::new(),
             model: Box::new(well_known_type),
+            identity: Box::new(|_| None),
+            probed: Probed::default(),
             ready: VecDeque::new(),
             events: VecDeque::new(),
         }
@@ -573,6 +581,24 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         model: impl Fn(u16, u16) -> Option<ValueType> + Send + Sync + 'static,
     ) {
         self.model = Box::new(model);
+    }
+
+    /// Sets what gives who the peer at an address has proved to be, in bytes, so that it is the same in
+    /// each session of a peer and of no other. Over a secure transport set it: a peer that acknowledges
+    /// requests and never responds may be sent no more than
+    /// [`probing_rate`](lwm2m_core::exchange::Params::probing_rate) (RFC 7252, section 4.7), and with it
+    /// what was sent in the last session still counts in the next. Give nothing that a peer only
+    /// claims, such as its address or its name, as then anyone could slow down another. By default no
+    /// address has one, and each counts by itself.
+    ///
+    /// Up to [`Config::max_registrations`] peers are remembered so, each until that is over. Past it the
+    /// one goes that would be over first. There is one for each identity, so a few peers cannot push
+    /// out the others.
+    pub fn set_identity(
+        &mut self,
+        identity: impl Fn(&A) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) {
+        self.identity = Box::new(identity);
     }
 
     /// All registrations, in no particular order.
@@ -763,7 +789,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     _ => usize::MAX,
                 })
             };
+            self.probed
+                .apply(peer.identity.as_ref(), &mut peer.transfers);
             let answers = peer.transfers.receive_as(datagram, now, admit, body);
+            let limit = self.config.max_registrations;
+            (self.probed).note(peer.identity.as_ref(), &peer.transfers, now, limit);
             // Before the message is handled, which can end the observation.
             let current = peer.current();
             // Nobody answers an acknowledgement, so the device counts from when it sent that. It
@@ -828,6 +858,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Does what is due.
     pub fn handle_timeout(&mut self, now: Duration) {
         self.expire(now);
+        self.probed.forget_until(now);
         while let Some(address) = take_due(&mut self.transfer_timers, now) {
             if let Some(peer) = self.peers.get_mut(&address) {
                 peer.timer = None;
@@ -853,7 +884,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             if let Some(peer) = self.peers.get_mut(&address) {
                 // The next registration from there would ask more of a device that does not respond.
                 let until = peer.transfers.probing().until();
-                if until > now {
+                if until > now && peer.identity.is_none() {
                     peer.forget_at = Some(until);
                     self.forgetting.insert((until, address));
                     continue;
@@ -872,6 +903,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             self.requests.next_expiry(),
             first(&self.transfer_timers),
             first(&self.forgetting),
+            self.probed.next_end(),
         ]
         .into_iter()
         .flatten()
@@ -885,7 +917,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 continue;
             };
             peer.ready = false;
-            if let Some(datagram) = peer.transfers.poll_transmit(now) {
+            self.probed
+                .apply(peer.identity.as_ref(), &mut peer.transfers);
+            let datagram = peer.transfers.poll_transmit(now);
+            let limit = self.config.max_registrations;
+            (self.probed).note(peer.identity.as_ref(), &peer.transfers, now, limit);
+            if let Some(datagram) = datagram {
                 peer.note_sent(&datagram, &self.config.transfers.exchange, now);
                 if let Some(device) = peer.current() {
                     let transfers = &peer.transfers;
@@ -918,6 +955,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.forgetting.insert((forget_at, address.clone()));
         let peer = Peer {
             transfers: Transfers::new(self.config.transfers, u32::from_ne_bytes(seed)),
+            identity: (self.identity)(&address),
             fresh: Fresh::new(self.config.fresh_within),
             registrations: Vec::new(),
             superseded: 0,
@@ -1206,6 +1244,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// section 6.5). When it never is, it counts until it has ended here, and for as long as one that
     /// was not acknowledged does (RFC 7252, section 4.7).
     fn send_waiting(&mut self, address: &A) {
+        if let Some(peer) = self.peers.get_mut(address) {
+            self.probed
+                .apply(peer.identity.as_ref(), &mut peer.transfers);
+        }
         let limit = self.config.transfers.exchange.nstart.max(1);
         while let Some(peer) = self.peers.get_mut(address)
             && let Some(device) = peer.current()

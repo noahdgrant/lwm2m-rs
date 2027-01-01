@@ -6,6 +6,7 @@ mod configuration;
 mod tests;
 
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
     string::{String, ToString},
     vec::Vec,
@@ -31,6 +32,7 @@ pub use configuration::{
 
 use crate::{
     Answer, AnyNameFromAnywhere, Content, Refusal, RequestError,
+    probed::{FindIdentity, Probed},
     request::{Expected, message},
     server::{TOKEN_LENGTH, response, take_due},
     well_known_type,
@@ -221,7 +223,8 @@ pub struct Config {
     /// How many addresses of clients that are not being configured are remembered, at least 1.
     /// When there is one more, the oldest is forgotten. Each is forgotten anyway after
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime): it is only
-    /// remembered to recognise a message that is repeated.
+    /// remembered to recognise a message that is repeated. As many clients that do not respond are
+    /// remembered over their sessions ([`BootstrapServer::set_identity`]).
     pub max_unregistered_addresses: usize,
     /// How many configurations that ask something the provider may give in one bootstrap, the first
     /// one included, which is always allowed. Past it the bootstrap fails with
@@ -444,6 +447,8 @@ struct Sent {
 
 struct Peer {
     transfers: Transfers,
+    /// What it has proved to be: see [`BootstrapServer::set_identity`].
+    identity: Option<Vec<u8>>,
     /// The Echo values that were sent there.
     fresh: Fresh,
     session: Option<Session>,
@@ -487,6 +492,8 @@ pub struct BootstrapServer<A, R, P, C> {
     random: R,
     provider: P,
     access: C,
+    identity: FindIdentity<A>,
+    probed: Probed,
     peers: BTreeMap<A, Peer>,
     /// The peers that have a session, by the name of the endpoint.
     sessions: BTreeMap<String, A>,
@@ -510,6 +517,8 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             random,
             provider,
             access,
+            identity: Box::new(|_| None),
+            probed: Probed::default(),
             peers: BTreeMap::new(),
             sessions: BTreeMap::new(),
             idle: BTreeSet::new(),
@@ -517,6 +526,24 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             ready: VecDeque::new(),
             events: VecDeque::new(),
         }
+    }
+
+    /// Sets what gives who the peer at an address has proved to be, in bytes, so that it is the same in
+    /// each session of a peer and of no other. Over a secure transport set it: a peer that acknowledges
+    /// requests and never responds may be sent no more than
+    /// [`probing_rate`](lwm2m_core::exchange::Params::probing_rate) (RFC 7252, section 4.7), and with it
+    /// what was sent in the last session still counts in the next. Give nothing that a peer only
+    /// claims, such as its address or its name, as then anyone could slow down another. By default no
+    /// address has one, and each counts by itself.
+    ///
+    /// Up to [`Config::max_unregistered_addresses`] peers are remembered so, each until that is over. Past it the
+    /// one goes that would be over first. There is one for each identity, so a few peers cannot push
+    /// out the others.
+    pub fn set_identity(
+        &mut self,
+        identity: impl Fn(&A) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) {
+        self.identity = Box::new(identity);
     }
 
     /// Configures a client that has not asked for it: the Server Initiated Bootstrap of LwM2M 1.0
@@ -582,13 +609,18 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             let (fresh, random) = (&mut peer.fresh, &mut self.random);
             let admit = |request: &Packet| fresh.admit(request, random, now);
             let body = |_: &Packet| Body::Whole(usize::MAX);
+            self.probed
+                .apply(peer.identity.as_ref(), &mut peer.transfers);
             peer.transfers.receive_as(datagram, now, admit, body);
+            let limit = self.config.max_unregistered_addresses;
+            (self.probed).note(peer.identity.as_ref(), &peer.transfers, now, limit);
         }
         self.handle_transfers(&from, now);
     }
 
     /// Does what is due.
     pub fn handle_timeout(&mut self, now: Duration) {
+        self.probed.forget_until(now);
         while let Some(address) = take_due(&mut self.timers, now) {
             let Some(peer) = self.peers.get_mut(&address) else {
                 continue;
@@ -606,7 +638,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             if let Some(peer) = self.peers.get_mut(&address) {
                 // The next bootstrap from there would ask more of a device that does not respond.
                 let until = peer.transfers.probing().until();
-                if until > now {
+                if until > now && peer.identity.is_none() {
                     peer.forget_at = Some(until);
                     self.idle.insert((until, address));
                     continue;
@@ -622,6 +654,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         first(&self.timers)
             .into_iter()
             .chain(first(&self.idle))
+            .chain(self.probed.next_end())
             .min()
     }
 
@@ -632,7 +665,12 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
                 continue;
             };
             peer.ready = false;
-            if let Some(datagram) = peer.transfers.poll_transmit(now) {
+            self.probed
+                .apply(peer.identity.as_ref(), &mut peer.transfers);
+            let datagram = peer.transfers.poll_transmit(now);
+            let limit = self.config.max_unregistered_addresses;
+            (self.probed).note(peer.identity.as_ref(), &peer.transfers, now, limit);
+            if let Some(datagram) = datagram {
                 // Behind the others, so that none has to wait for all of another's.
                 self.settle(&address, now);
                 return Some((address, datagram));
@@ -651,6 +689,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         self.random.fill(&mut seed);
         let peer = Peer {
             transfers: Transfers::new(self.config.transfers, u32::from_ne_bytes(seed)),
+            identity: (self.identity)(&address),
             fresh: Fresh::new(self.config.fresh_within),
             session: None,
             forget_at: None,
@@ -942,6 +981,8 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         let mut token = [0; TOKEN_LENGTH];
         self.random.fill(&mut token);
         packet.set_token(token.to_vec());
+        self.probed
+            .apply(peer.identity.as_ref(), &mut peer.transfers);
         match peer.transfers.send(packet) {
             Ok(message_id) => {
                 // It may wait for one of the session before that the client did not acknowledge.

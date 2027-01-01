@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 
+use sha2::{Digest, Sha256};
 use tokio::{
     net::ToSocketAddrs,
     sync::{mpsc, oneshot},
@@ -373,6 +374,17 @@ impl ServerTransport for DtlsServer {
         self.sessions
             .current(&peer)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the client has no session"))
+    }
+
+    fn identity(peer: &DtlsPeer) -> Option<Vec<u8>> {
+        let (kind, bytes) = match peer.identity() {
+            DtlsIdentity::PreSharedKey(identity) => (0, identity),
+            DtlsIdentity::RawPublicKey(key) => (1, key),
+            DtlsIdentity::Certificate(certificate) => (2, certificate.as_der()),
+        };
+        // A certificate is long, and is kept for each client that does not respond.
+        let hash = Sha256::new().chain_update([kind]).chain_update(bytes);
+        Some(hash.finalize().to_vec())
     }
 
     fn is_unused(&self, peer: &DtlsPeer) -> bool {

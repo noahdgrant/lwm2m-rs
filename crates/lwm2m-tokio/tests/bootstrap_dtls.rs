@@ -495,6 +495,41 @@ async fn a_device_that_starts_over_in_a_new_session_ends_the_one_before() {
     drop(gone);
 }
 
+/// RFC 7252, section 4.7: PROBING_RATE is for the device, which is the same one in its next session.
+#[tokio::test]
+async fn a_device_that_does_not_respond_is_not_configured_in_its_next_session() {
+    let (transport, address) = bind(BOOTSTRAP).await;
+    // It takes more than the 247 seconds for which a request can be outstanding, at a byte a second.
+    let provider = |_: &DtlsPeer, _: &BootstrapRequest| {
+        let large = Node::new(Path::Resource(4242, 0, 0), vec![0; 600].into());
+        Ok(Configuration::new().write(Path::Instance(4242, 0), [large]))
+    };
+    let server = BootstrapServer::new(transport, Config::default(), provider);
+    tokio::spawn(server.run());
+
+    // Whether it gets a Bootstrap-Write before the answer to a ping.
+    for (name, is_written) in [("device", true), ("device", false), ("other", true)] {
+        let objects = objects(address, credentials(BOOTSTRAP, name));
+        let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+        let mut device = connector.connect(ProtocolVersion::V1_1).await.unwrap();
+        let mut buffer = [0; 1500];
+        // A POST to /bs.
+        device.send(b"\x40\x02\x00\x01\xb2bs").await.unwrap();
+        let length = timeout(SOON, device.receive(&mut buffer)).await;
+        assert_eq!(buffer[..length.unwrap().unwrap()], *b"\x60\x44\x00\x01");
+        if is_written {
+            let length = timeout(SOON, device.receive(&mut buffer)).await;
+            assert!(length.unwrap().unwrap() > 600);
+            let acknowledgement = [0x60, 0, buffer[2], buffer[3]];
+            device.send(&acknowledgement).await.unwrap();
+        }
+        device.send(b"\x40\x00\x00\x02").await.unwrap();
+        let length = timeout(SOON, device.receive(&mut buffer)).await;
+        let answer = &buffer[..length.unwrap().unwrap()];
+        assert_eq!(answer, b"\x70\x00\x00\x02", "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_server_cannot_start_with_a_device_that_has_no_session() {
     let (address, mut events) = serve(anywhere(), EndpointIsIdentity).await;

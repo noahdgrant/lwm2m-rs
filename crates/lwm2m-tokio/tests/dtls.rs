@@ -1111,6 +1111,69 @@ async fn no_identity_updates_or_ends_the_registration_of_another() {
     assert_eq!(server.by_endpoint("device").await.unwrap(), None);
 }
 
+/// A Write that takes more than the 247 seconds for which a request can be outstanding, at a byte a second.
+fn firmware() -> Vec<Node> {
+    let package = Value::Opaque(vec![0; 600]);
+    vec![Node::new(Path::Resource(5, 0, 0), package)]
+}
+
+fn ping() -> Packet {
+    let mut ping = Packet::new();
+    ping.header.code = MessageClass::Empty;
+    ping
+}
+
+/// RFC 7252, section 4.7: PROBING_RATE is for the device, which is the same one in its next session.
+#[tokio::test]
+async fn a_device_that_does_not_respond_is_sent_no_more_in_its_next_session() {
+    let (server, _events, address) = serve(bind_for_all().await).await;
+    let mut other = Peer::register(address, "other").await;
+    for (name, connector) in [
+        ("device", connector(address, "device")),
+        ("raw", raw_connector(address, &DEVICE, &SERVER)),
+        ("certified", certified_connector(address, &DEVICE, &SERVER)),
+    ] {
+        let mut silent = Peer::connect(&connector).await;
+        silent.register_as(name).await;
+        let writes = server.write(name, Path::Resource(5, 0, 0), firmware());
+        let write = tokio::select! {
+            biased;
+            ended = writes => panic!("{ended:?}"),
+            write = silent.receive() => write,
+        };
+        let mut acknowledgement = ping();
+        (acknowledgement.header).set_type(MessageType::Acknowledgement);
+        acknowledgement.header.message_id = write.header.message_id;
+        silent.send(&acknowledgement).await;
+        // The server has taken that when it answers this.
+        let answer = silent.confirm(ping()).await;
+        assert_eq!(answer.header.get_type(), MessageType::Reset);
+
+        let mut silent = Peer::connect(&connector).await;
+        let created = silent.register_as(name).await;
+        assert_eq!(created.header.get_code(), "2.01");
+        let held = server.write(name, Path::Resource(5, 0, 0), firmware());
+        let goes = server.write("other", Path::Resource(5, 0, 0), firmware());
+        tokio::pin!(held, goes);
+        // The server comes to the second after the first.
+        let write = tokio::select! {
+            biased;
+            ended = &mut held => panic!("{ended:?}"),
+            ended = &mut goes => panic!("{ended:?}"),
+            write = other.receive() => write,
+        };
+        let mut done = Packet::new();
+        done.header.set_type(MessageType::Acknowledgement);
+        done.header.code = MessageClass::Response(ResponseType::Changed);
+        done.header.message_id = write.header.message_id;
+        done.set_token(write.get_token().to_vec());
+        other.send(&done).await;
+        timeout(SOON, goes).await.unwrap().unwrap();
+        let answer = silent.confirm(ping()).await;
+        assert_eq!(answer.header.get_type(), MessageType::Reset, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn an_observation_takes_values_only_from_its_session_and_goes_on_in_the_next() {
     let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();

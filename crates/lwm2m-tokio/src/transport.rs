@@ -241,6 +241,14 @@ pub trait ServerTransport: Send + 'static {
         let _ = peer;
     }
 
+    /// What a client has proved to be, so that it is the same in each of its sessions and of no other
+    /// client: see [`lwm2m_server::Server::set_identity`]. By default no client has proved anything,
+    /// as is right without security.
+    fn identity(peer: &Self::Peer) -> Option<Vec<u8>> {
+        let _ = peer;
+        None
+    }
+
     /// Sends a datagram. If it fails the datagram is lost, as any can be.
     ///
     /// The driver does nothing else until this ends, not even for a time limit of its own. A

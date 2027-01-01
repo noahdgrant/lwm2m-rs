@@ -1624,3 +1624,123 @@ fn a_request_waits_for_one_that_nobody_acknowledged_and_that_time_does_not_count
         assert_eq!(ended(&mut server).0, second);
     }
 }
+
+/// Who a peer has proved to be in these tests, where each tenth address is another session of it.
+fn identity(address: &Address) -> Option<Vec<u8>> {
+    Some(vec![u8::try_from(address % 10).unwrap()])
+}
+
+/// What a device gets in an hour, in bytes, that acknowledges each Write and responds to none. It has
+/// a new session each minute.
+fn bytes_over_sessions(mut server: TestServer) -> usize {
+    let mut bytes = 0;
+    for second in 0..3600 {
+        let now = START + seconds(second);
+        server.handle_timeout(now);
+        events(&mut server);
+        let mut device = Device::new(u16::try_from(second / 60 * 10 + 1).unwrap());
+        if second % 60 == 0 {
+            device.ask(
+                &mut server,
+                RequestType::Post,
+                &format!("/rd?{V1_1}"),
+                OBJECTS,
+                now,
+            );
+            let id = server.by_endpoint("dev").unwrap().id;
+            let value = text(MANUFACTURER, &"a".repeat(900));
+            let write = Request::write(MANUFACTURER, vec![value]);
+            // It is refused when enough of them wait.
+            let _ = server.send(&id, &write, now);
+        }
+        while let Some((to, datagram)) = server.poll_transmit(now) {
+            let packet = Packet::from_bytes(&datagram).unwrap();
+            if matches!(packet.header.code, MessageClass::Request(_)) {
+                bytes += datagram.len();
+                let [high, low] = packet.header.message_id.to_be_bytes();
+                server.receive(to, &[0x60, 0, high, low], now);
+            }
+        }
+    }
+    bytes
+}
+
+#[test]
+fn a_device_that_does_not_respond_gets_a_byte_a_second_over_all_its_sessions() {
+    // RFC 7252, section 4.7. What is outstanding ends with the session (section 9.1.1), but not that.
+    let mut server = server_with(Config::default());
+    server.set_identity(identity);
+    let bytes = bytes_over_sessions(server);
+    assert!(bytes > 900 && bytes <= 3600 + 247 + 950, "{bytes}");
+    // Without an identity each session is a device of its own.
+    let bytes = bytes_over_sessions(server_with(Config::default()));
+    assert!(bytes > 50_000, "{bytes}");
+}
+
+/// Registers in a session, and has the server send a Write of this size. Gives whether it goes out, and
+/// then only acknowledges it.
+fn is_sent(server: &mut TestServer, address: Address, size: usize, now: Duration) -> bool {
+    let name = format!("dev{}", address % 10);
+    let mut device = Device::new(address);
+    let uri = format!("/rd?ep={name}&lt=600&lwm2m=1.1");
+    device.ask(server, RequestType::Post, &uri, OBJECTS, now);
+    let id = server.by_endpoint(&name).unwrap().id;
+    let write = Request::write(MANUFACTURER, vec![text(MANUFACTURER, &"a".repeat(size))]);
+    server.send(&id, &write, now).unwrap();
+    let Some((to, datagram)) = server.poll_transmit(now) else {
+        return false;
+    };
+    assert_eq!(to, address);
+    server.receive(to, &[0x60, 0, datagram[2], datagram[3]], now);
+    true
+}
+
+#[test]
+fn a_device_that_does_not_respond_slows_down_no_other_and_is_forgotten_in_time() {
+    let mut server = server_with(Config::default());
+    server.set_identity(identity);
+    assert!(is_sent(&mut server, 1, 900, START));
+    assert!(!is_sent(&mut server, 11, 900, START));
+    assert!(is_sent(&mut server, 2, 900, START));
+    // A response in a new session ends it.
+    let mut device = Device::new(21);
+    let uri = "/rd?ep=dev1&lt=600&lwm2m=1.1";
+    device.ask(&mut server, RequestType::Post, uri, OBJECTS, START);
+    let mut answer = response(ResponseType::Content);
+    answer.header.set_type(MessageType::NonConfirmable);
+    server.receive(21, &answer.to_bytes().unwrap(), START);
+    assert!(is_sent(&mut server, 31, 900, START));
+    // Nothing is left of any of them in the end.
+    let mut last = START;
+    while let Some(at) = server.poll_timeout() {
+        server.handle_timeout(at);
+        events(&mut server);
+        last = at;
+    }
+    assert!(is_sent(&mut server, 41, 900, last));
+}
+
+#[test]
+fn past_the_limit_the_device_goes_that_would_be_forgotten_first() {
+    let mut config = Config::default();
+    config.max_registrations = 2;
+    let mut server = server_with(config);
+    server.set_identity(identity);
+    let sent = |server: &mut TestServer, address, size| {
+        let sent = is_sent(server, address, size, START);
+        let name = format!("dev{}", address % 10);
+        let id = server.by_endpoint(&name).unwrap().id;
+        server.remove(&id, START);
+        sent
+    };
+    assert!(sent(&mut server, 1, 900));
+    assert!(sent(&mut server, 2, 300));
+    // However many sessions one has, it counts once.
+    for session in 1..9 {
+        assert!(!sent(&mut server, session * 10 + 2, 300));
+    }
+    assert!(sent(&mut server, 3, 400));
+    assert!(!sent(&mut server, 101, 1));
+    assert!(!sent(&mut server, 103, 1));
+    assert!(sent(&mut server, 102, 1));
+}

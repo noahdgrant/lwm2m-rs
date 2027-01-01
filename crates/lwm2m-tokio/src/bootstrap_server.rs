@@ -197,9 +197,10 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
     /// With [`AnyNameFromAnywhere`](lwm2m_server::AnyNameFromAnywhere) a device gets the
     /// configuration of any name it sends, with the keys in it.
     pub fn with_access(transport: T, config: Config, provider: P, access: C) -> Self {
-        let server = lwm2m_server::bootstrap::BootstrapServer::with_access(
+        let mut server = lwm2m_server::bootstrap::BootstrapServer::with_access(
             config, OsRandom, provider, access,
         );
+        server.set_identity(T::identity);
         let (sender, commands) = mpsc::channel(COMMAND_CAPACITY);
         Self {
             server,
