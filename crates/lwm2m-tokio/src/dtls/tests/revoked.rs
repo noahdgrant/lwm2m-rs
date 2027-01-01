@@ -7,12 +7,12 @@ use sha2::{Digest, Sha256};
 
 use super::super::{DtlsIdentity, revoked::Changes};
 use super::{
-    authorities::{certificate, chain, client_says, device, parts, server, server_says},
+    authorities::{certificate, chain, client_says, device, parts, server, server_says, with_hash},
     raw_public_keys::HERE,
     resumption::{again, keeping},
     *,
 };
-use crate::keys::{ECDSA_SHA256, Template, ed25519, name};
+use crate::keys::{DNS_NAME, ECDSA_SHA256, SERVER_AUTH, SIGNS, Template, ed25519, name};
 
 const ELSEWHERE: &str = "192.0.2.5:9";
 
@@ -572,6 +572,113 @@ fn a_change_of_the_list_is_seen_once() {
     list.replace([]);
     assert!(changes.take() && !changes.take());
     assert!(!Changes::of(None).take());
+}
+
+/// RFC 7925, section 4.4.1. Only a certificate that is known in full may have a wildcard, and it can be revoked
+/// as any other. One that may not is revoked first of all.
+#[test]
+fn a_revoked_certificate_with_a_wildcard_is_refused_as_revoked() {
+    let names = [
+        (DNS_NAME, &b"example.com"[..]),
+        (DNS_NAME, b"*.example.com"),
+    ];
+    let leaf = Template::new("server", &SERVER).names(&names);
+    let leaf = leaf.usage(SIGNS).purpose(SERVER_AUTH);
+    let chain = chain(&leaf.numbered(5), &middle());
+    let leaf = certificate(chain[0].clone());
+    let exactly = ServerCertificate::exactly(leaf.clone());
+    let signed = ServerCertificate::signed_by(root()).unwrap();
+    let refused = Err(dtls::PeerRejected::CertificateUnknown);
+    for (expected, otherwise) in [(exactly, Ok(())), (signed, refused)] {
+        let list = RevokedCertificates::new();
+        let says = || client_says(expected.clone().with_checks(checks(&list)), &chain);
+        assert_eq!(says(), otherwise);
+        for revoked in both(&leaf) {
+            list.replace([revoked]);
+            assert_eq!(says(), Err(CertificateRevoked));
+        }
+    }
+}
+
+/// RFC 7925, section 4.4.4.
+#[test]
+fn a_certificate_can_be_revoked_whichever_hash_it_is_signed_with() {
+    for bits in [256, 384, 512] {
+        let chain = |leaf: Template| {
+            [
+                with_hash(&leaf.numbered(5), "middle", &OTHER, bits),
+                with_hash(&middle(), "root", &P384, bits),
+            ]
+        };
+        let (of_server, of_device) = (chain(server()), chain(device()));
+        let list = RevokedCertificates::new();
+        let by_client = || {
+            let expected = ServerCertificate::signed_by(root()).unwrap();
+            client_says(expected.with_checks(checks(&list)), &of_server)
+        };
+        let by_server = || server_says(checks(&list), &of_device).map(drop);
+        assert_eq!((by_client(), by_server()), (Ok(()), Ok(())), "{bits}");
+        for at in [0, 1] {
+            for (way, (of_server, of_device)) in both(&certificate(of_server[at].clone()))
+                .into_iter()
+                .zip(both(&certificate(of_device[at].clone())))
+                .enumerate()
+            {
+                list.replace([of_server, of_device]);
+                let refused = (Err(CertificateRevoked), Err(CertificateRevoked));
+                assert_eq!((by_client(), by_server()), refused, "{bits} {at} {way}");
+            }
+        }
+    }
+}
+
+/// RFC 7925, sections 4.4.5 and 11. Our server gets the certificate all the same, and with it what to compare.
+#[test]
+fn a_client_with_the_url_of_its_certificate_and_small_datagrams_is_revoked_and_revokes_as_any_other()
+ {
+    let now = Instant::now();
+    let certificates = [
+        ("http://example.com/a", [1; 20]),
+        ("http://example.com/b", [2; 20]),
+    ];
+    for of_server in [true, false] {
+        let (at_server, at_device) = (RevokedCertificates::new(), RevokedCertificates::new());
+        let expected = ServerCertificate::signed_by(root()).unwrap();
+        let verifier = expected
+            .with_checks(checks(&at_device))
+            .verifier("example.com");
+        let own = own(device().numbered(4), &DEVICE);
+        let revoked = match of_server {
+            true => RevokedCertificate::of(&certificate(shown()[0].clone())),
+            false => RevokedCertificate::of(own.certificate()),
+        };
+        let setup = || {
+            let options = ClientOptions {
+                certificate_url: Some(CertificateUrl::for_each(&certificates).unwrap()),
+                handshake: HandshakeParams::DEFAULT.with_max_datagram(600),
+                keeps_session: true,
+                ..ClientOptions::default()
+            };
+            let proof = Proof::Certificate(own.clone(), verifier.clone().unwrap());
+            Setup::client(proof, options)
+        };
+        let mut server = sessions(&at_server, now);
+        let mut first = Device::start(HERE, &setup(), now);
+        let peer = connect(&mut server, &mut first, now);
+        let list = if of_server { &at_device } else { &at_server };
+        list.add(revoked.unwrap());
+        if of_server {
+            assert!(first.session.is_revoked());
+            let mut next = Device::start(ELSEWHERE, &setup(), now);
+            assert_eq!(alert_of(&mut server, &mut next, now), 44);
+        } else {
+            server.end_revoked();
+            assert!(!server.is_there(&peer));
+            let mut next = Device::start(ELSEWHERE, &setup(), now);
+            exchange(&mut server, &mut next, now);
+            assert_eq!(super::raw_public_keys::alert(&next), Some(44));
+        }
+    }
 }
 
 /// A server that knows a certificate, and has the list for others.

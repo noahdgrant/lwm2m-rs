@@ -146,7 +146,7 @@ fn a_certificate_is_followed_to_its_authority() {
 }
 
 /// The certificate that an issuer makes of this, with ECDSA and the hash of this length.
-fn with_hash(template: &Template, issuer: &str, keys: &Keys, bits: usize) -> Vec<u8> {
+pub(super) fn with_hash(template: &Template, issuer: &str, keys: &Keys, bits: usize) -> Vec<u8> {
     use p256::ecdsa::signature::hazmat::PrehashSigner;
 
     let algorithm = match bits {
