@@ -293,9 +293,11 @@ fn signed(name: &str, keys: &Keys) -> CertificateKeyPair {
 
 /// A server that takes whom the authority has signed, by the name in the certificate.
 async fn bind_with_authority() -> DtlsServer {
-    let checks = CertificateChecks::new()
-        .with_authority(authority())
-        .unwrap();
+    bind_with(CertificateChecks::new()).await
+}
+
+async fn bind_with(checks: CertificateChecks) -> DtlsServer {
+    let checks = checks.with_authority(authority()).unwrap();
     let credentials = DtlsCredentials::new().with_certificate_authorities(
         signed("lwm2m.example.com", &SERVER),
         checks,
@@ -754,7 +756,10 @@ fn with_list(server: SocketAddr) -> (DtlsConnector, RevokedCertificates) {
 }
 
 fn revoked_server() -> RevokedCertificate {
-    let own = signed("lwm2m.example.com", &SERVER);
+    with_key_of(&signed("lwm2m.example.com", &SERVER))
+}
+
+fn with_key_of(own: &CertificateKeyPair) -> RevokedCertificate {
     RevokedCertificate::with_public_key(
         Sha256::digest(own.certificate().public_key().as_der()).into(),
     )
@@ -823,6 +828,93 @@ async fn a_registration_ends_when_the_certificate_of_the_server_is_revoked() {
     revoked.replace([]);
     client.register().await.unwrap();
     self::registered(&mut events).await;
+}
+
+/// It only waits for a client that sends nothing, and has nothing to send itself.
+#[tokio::test]
+async fn a_change_of_the_list_wakes_a_server_that_waits() {
+    let revoked = RevokedCertificates::new();
+    let checks = CertificateChecks::new().with_revoked(revoked.clone());
+    let mut server = bind_with(checks).await;
+    let address = server.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let mut buffer = [0; 100];
+        loop {
+            let (length, from) = server.receive(&mut buffer).await.unwrap();
+            server.send(&from, &buffer[..length]).await.unwrap();
+        }
+    });
+    let connector = signed_connector(address, signed("device", &DEVICE), "lwm2m.example.com");
+    let mut peer = Peer::connect(&connector).await;
+    peer.send(&ping()).await;
+    peer.receive().await;
+    revoked.add(with_key_of(&signed("device", &DEVICE)));
+    assert_eq!(peer.closed().await, Some(Alert(0)));
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_server_ends_the_session_of_a_client_whose_certificate_is_revoked() {
+    let revoked = RevokedCertificates::new();
+    let checks = CertificateChecks::new().with_revoked(revoked.clone());
+    let (server, _events, address) = serve(bind_with(checks).await).await;
+    let connector = |name, keys| signed_connector(address, signed(name, keys), "lwm2m.example.com");
+    let mut other = Peer::connect(&connector("other", &OTHER)).await;
+    other.register_as("other").await;
+    let device = connector("device", &DEVICE);
+    let mut peer = Peer::connect(&device).await;
+    peer.register_as("device").await;
+    let registration = self::device(&server, "device").await;
+    let read = server.read("device", BATTERY);
+    tokio::pin!(read);
+    let asked = tokio::select! {
+        biased;
+        ended = &mut read => panic!("{ended:?}"),
+        asked = peer.receive() => asked,
+    };
+    peer.acknowledge(&asked).await;
+
+    revoked.add(with_key_of(&signed("device", &DEVICE)));
+    assert_eq!(peer.closed().await, Some(Alert(0)));
+    let refused = timeout(SOON, device.connect(ProtocolVersion::V1_1)).await;
+    assert_eq!(Alert::of(&refused.unwrap().unwrap_err()), Some(Alert(44)));
+    // As with any client that has gone, its registration is there until it is over or removed.
+    server.remove(registration.id).await.unwrap().unwrap();
+    let error = timeout(SOON, read).await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, ServerError::Request(RequestError::NotRegistered)),
+        "{error:?}"
+    );
+    let answer = other.confirm(ping()).await;
+    assert_eq!(answer.header.get_type(), MessageType::Reset);
+}
+
+/// For an application that decides by itself.
+#[tokio::test]
+async fn an_application_ends_the_session_of_a_client() {
+    let transport = bind_for_all().await;
+    let handle = transport.handle();
+    let (server, _events, address) = serve(transport).await;
+    let mut other = Peer::register(address, "other").await;
+    for (name, connector) in [
+        ("device", connector(address, "device")),
+        ("raw", raw_connector(address, &DEVICE, &SERVER)),
+        ("certified", certified_connector(address, &DEVICE, &SERVER)),
+    ] {
+        let mut peer = Peer::connect(&connector).await;
+        peer.register_as(name).await;
+        let registration = device(&server, name).await;
+        let end = || timeout(SOON, handle.end_session(registration.address.identity()));
+        assert!(end().await.unwrap().unwrap(), "{name}");
+        assert_eq!(peer.closed().await, Some(Alert(0)), "{name}");
+        assert!(!end().await.unwrap().unwrap(), "{name}");
+        // The credentials still let it in.
+        let mut peer = Peer::connect(&connector).await;
+        let created = peer.register_as(name).await;
+        assert_eq!(created.header.get_code(), "2.01", "{name}");
+    }
+    let answer = other.confirm(ping()).await;
+    assert_eq!(answer.header.get_type(), MessageType::Reset);
 }
 
 /// What a connector was asked to forget: when, and when there is something to forget next.
@@ -1529,6 +1621,13 @@ impl Peer {
         self.confirm(request).await.header.get_code()
     }
 
+    /// Waits until the server ends the session, and gives the alert that says so.
+    async fn closed(&mut self) -> Option<Alert> {
+        let mut buffer = [0; 1500];
+        let ended = timeout(SOON, self.connection.receive(&mut buffer)).await;
+        Alert::of(&ended.unwrap().unwrap_err())
+    }
+
     async fn receive(&mut self) -> Packet {
         let mut buffer = [0; 1500];
         let length = timeout(SOON, self.connection.receive(&mut buffer)).await;
@@ -1555,6 +1654,16 @@ impl Peer {
         let answer = self.receive().await;
         assert_eq!(answer.header.message_id, id);
         answer
+    }
+
+    /// Says that this has come, and no more. The server knows it when this ends.
+    async fn acknowledge(&mut self, request: &Packet) {
+        let mut acknowledgement = ping();
+        (acknowledgement.header).set_type(MessageType::Acknowledgement);
+        acknowledgement.header.message_id = request.header.message_id;
+        self.send(&acknowledgement).await;
+        let answer = self.confirm(ping()).await;
+        assert_eq!(answer.header.get_type(), MessageType::Reset);
     }
 
     /// Answers the request to observe, and gives it.
@@ -1696,13 +1805,7 @@ async fn a_device_that_does_not_respond_is_sent_no_more_in_its_next_session() {
             ended = writes => panic!("{ended:?}"),
             write = silent.receive() => write,
         };
-        let mut acknowledgement = ping();
-        (acknowledgement.header).set_type(MessageType::Acknowledgement);
-        acknowledgement.header.message_id = write.header.message_id;
-        silent.send(&acknowledgement).await;
-        // The server has taken that when it answers this.
-        let answer = silent.confirm(ping()).await;
-        assert_eq!(answer.header.get_type(), MessageType::Reset);
+        silent.acknowledge(&write).await;
 
         let mut silent = Peer::connect(&connector).await;
         let created = silent.register_as(name).await;

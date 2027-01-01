@@ -1596,6 +1596,9 @@ async fn a_server_that_is_gone_connects_to_no_device() {
     let called = DtlsDevice::with_pre_shared_key(address, "device");
     let error = handle.connect(called).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    let identity = DtlsIdentity::PreSharedKey(b"device");
+    let error = handle.end_session(identity).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
 }
 
 /// Waits until the server has no session with the device, and makes sure that it has not configured

@@ -5,6 +5,7 @@ use std::io;
 use dtls::crypto::Dtls12CipherSuite;
 use lwm2m_core::bootstrap::{CertificateUsage, Matching};
 
+use super::super::DtlsIdentity;
 use super::{
     certificates::{own, servers},
     *,
@@ -766,5 +767,75 @@ fn a_handshake_of_the_server_survives_the_loss_of_any_datagram() {
             }
         };
         assert!(talk(&mut server, &mut device, &peer, time), "{lost}");
+    }
+}
+
+/// The server is the DTLS client then. However far the two are, nothing is left of the session.
+#[test]
+fn a_server_ends_what_it_has_begun_with_a_device_that_it_shuts_out() {
+    let now = Instant::now();
+    let signed = || {
+        let signed = Template::new("device", &DEVICE).signed_by("root", &OTHER);
+        CertificateKeyPair::new(Certificate::new(signed).unwrap(), DEVICE.private()).unwrap()
+    };
+    let account = move || {
+        let server = servers().certificate().clone();
+        DtlsConnector::with_certificate(HOST, signed(), server).unwrap()
+    };
+    for is_revoked in [true, false] {
+        for last in 0.. {
+            let list = RevokedCertificates::new();
+            let root = Template::new("root", &OTHER).authority();
+            let root = Certificate::new(root.self_signed(&OTHER)).unwrap();
+            let checks = CertificateChecks::new().with_authority(root).unwrap();
+            let credentials = DtlsCredentials::new().with_certificate_authorities(
+                servers(),
+                checks.with_revoked(list.clone()),
+                Certificate::endpoint_name,
+            );
+            let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
+            let mut device = Listening::new(account, now);
+            let shut_out = |server: &mut Sessions| {
+                if is_revoked {
+                    list.add(RevokedCertificate::of(signed().certificate()).unwrap());
+                    server.end_revoked();
+                } else {
+                    let signed = signed();
+                    let identity = DtlsIdentity::Certificate(signed.certificate());
+                    server.end_session_of(identity.into());
+                }
+            };
+            call(&mut server, &of_certificate("device"), now);
+            let mut count = 0;
+            loop {
+                for (_, datagram) in take_sent(&mut server) {
+                    device.receive(address(SERVER_AT), &datagram, now);
+                }
+                let up = take_sent(&mut device.sessions);
+                if up.is_empty() {
+                    break;
+                }
+                for (_, datagram) in up {
+                    if count == last {
+                        shut_out(&mut server);
+                    }
+                    count += 1;
+                    server.receive(address(DEVICE_AT), &datagram, now);
+                }
+            }
+            if count <= last {
+                // It has all that there is.
+                assert!(last > 1);
+                let peer = server.poll_called().unwrap().1.unwrap();
+                assert!(talk(&mut server, &mut device, &peer, now));
+                shut_out(&mut server);
+                exchange(&mut server, &mut device, now);
+                assert!(server.is_empty() && device.sessions.is_empty());
+                break;
+            }
+            assert!(server.is_empty(), "{is_revoked} {last}");
+            let error = error(outcome(&mut server, &mut device, now).1);
+            assert_ne!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        }
     }
 }

@@ -80,6 +80,12 @@ pub fn replaced() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, error)
 }
 
+impl Call {
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+}
+
 impl Sessions {
     /// Starts a handshake with a device at this address, and gives its number. One that is under way
     /// goes on, as an answer to that would confuse the next. When it is with another device it ends.
@@ -160,12 +166,14 @@ impl Sessions {
                 (own, endpoint)
             }
         };
+        let (clients, relied) = trust.in_session();
         let expected = Expected {
-            clients: trust.clients.clone(),
+            clients,
             endpoint: endpoint.clone(),
             name: known_as(endpoint),
         };
-        let setup = Setup::to_device(own, Arc::new(expected), suites, name(endpoint));
+        let mut setup = Setup::to_device(own, Arc::new(expected), suites, name(endpoint));
+        setup.relied = relied;
         Ok((setup, None))
     }
 
@@ -224,7 +232,7 @@ impl Sessions {
                 claim,
             };
             let peer = self.establish(to, made, output, now).ok_or_else(|| {
-                let error = "the server has no room for another session";
+                let error = "the server has no room for another session, or has ended it";
                 io::Error::new(io::ErrorKind::QuotaExceeded, error)
             });
             self.called.push_back((call.number, peer));

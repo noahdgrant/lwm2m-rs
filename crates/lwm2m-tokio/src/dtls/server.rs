@@ -10,7 +10,7 @@ use tokio::{
 
 use super::{
     DtlsCredentials, DtlsDevice, DtlsIdentity, EndpointIsIdentity, PreSharedKey, calls::replaced,
-    credentials::Identity, session::MAX_DATAGRAM, sessions::Sessions,
+    credentials::Identity, revoked::Changes, session::MAX_DATAGRAM, sessions::Sessions,
 };
 use crate::{ServerTransport, UdpPeer, UdpServer, runtime::COMMAND_CAPACITY, udp::copy};
 
@@ -158,9 +158,17 @@ pub struct DtlsServer {
     buffer: Vec<u8>,
     /// For the handles. It also keeps the other end from closing.
     handle: DtlsHandle,
-    connects: mpsc::Receiver<Connect>,
+    commands: mpsc::Receiver<Command>,
     /// Who waits for the end of a handshake, by its number.
     connecting: BTreeMap<u64, Reply>,
+    /// Of the list of certificates that were revoked.
+    revoked: Changes,
+}
+
+/// What a handle asks for.
+enum Command {
+    Connect(Connect),
+    EndSession(Identity, oneshot::Sender<bool>),
 }
 
 struct Connect {
@@ -170,10 +178,14 @@ struct Connect {
 
 type Reply = oneshot::Sender<io::Result<DtlsPeer>>;
 
-/// Has a [`DtlsServer`] connect to devices, while something receives from that, as a
-/// [`BootstrapServer`](crate::BootstrapServer) that runs does.
+/// Has a [`DtlsServer`] connect to devices and end the sessions of clients, while something receives from that,
+/// as a [`Server`](crate::Server) or a [`BootstrapServer`](crate::BootstrapServer) that runs does.
 #[derive(Clone, Debug)]
-pub struct DtlsHandle(mpsc::Sender<Connect>);
+pub struct DtlsHandle(mpsc::Sender<Command>);
+
+fn gone() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "the server is gone")
+}
 
 impl DtlsHandle {
     /// Does a handshake with a device that waits for one, and gives the session. The device is the
@@ -222,11 +234,31 @@ impl DtlsHandle {
     /// When this is dropped before it is done the handshake goes on, and the next call for the same
     /// device gets what comes of it. Without one the session is closed if it comes to that.
     pub async fn connect(&self, device: DtlsDevice) -> io::Result<DtlsPeer> {
-        let gone = || io::Error::new(io::ErrorKind::NotConnected, "the server is gone");
         let (reply, answer) = oneshot::channel();
-        let connect = Connect { device, reply };
+        let connect = Command::Connect(Connect { device, reply });
         self.0.send(connect).await.map_err(|_| gone())?;
         answer.await.map_err(|_| gone())?
+    }
+
+    /// Ends the session of the client that has proved to be this one, and tells it. Gives whether it had one. The
+    /// address of a [`Registration`](lwm2m_server::Registration) has the [identity](DtlsPeer::identity).
+    ///
+    /// It is for an application that does not let a client in any more, such as one whose key was stolen. **Take
+    /// it out of the [credentials](DtlsCredentials) first**, or it comes back with its next handshake. They are
+    /// only asked in handshakes, also in those that go on with an earlier session. What was sent in the session
+    /// and not read yet is dropped, and a handshake that was let in before this comes to nothing.
+    ///
+    /// The registration of the client stays until its lifetime is over, unless the application
+    /// [removes](crate::Server::remove) it. A request that waits for its answer fails as with any client that has
+    /// gone: when its time is over, or at once when the registration is removed. With a [list](crate::CertificateChecks::with_revoked) of revoked certificates the server ends the
+    /// sessions by itself.
+    ///
+    /// The error is of the kind [`NotConnected`](io::ErrorKind::NotConnected), when the server is gone.
+    pub async fn end_session(&self, identity: DtlsIdentity<'_>) -> io::Result<bool> {
+        let (reply, answer) = oneshot::channel();
+        let end = Command::EndSession(identity.into(), reply);
+        self.0.send(end).await.map_err(|_| gone())?;
+        answer.await.map_err(|_| gone())
     }
 }
 
@@ -248,7 +280,8 @@ impl DtlsServer {
     /// not. The alert for a wrong key does not show a difference, but the server
     /// does nothing else meanwhile, so how long it takes to answer anything else can show it, and with
     /// that whether the identity is known. What it reads there can change at any time. A session that
-    /// was made with a key goes on when that key is gone, but the client cannot come back with it.
+    /// was made with a key goes on when that key is gone, until [`DtlsHandle::end_session`] ends it, but the
+    /// client cannot come back with it.
     ///
     /// # Panics
     ///
@@ -293,19 +326,21 @@ impl DtlsServer {
         }
         let udp = UdpServer::bind(address).await?;
         let sessions = Sessions::new(config, credentials, Instant::now().into_std());
+        let revoked = Changes::of(sessions.revoked());
         let buffer = vec![0; MAX_DATAGRAM];
-        let (sender, connects) = mpsc::channel(COMMAND_CAPACITY);
+        let (sender, commands) = mpsc::channel(COMMAND_CAPACITY);
         Ok(Self {
             udp,
             sessions,
             buffer,
             handle: DtlsHandle(sender),
-            connects,
+            commands,
             connecting: BTreeMap::new(),
+            revoked,
         })
     }
 
-    /// A handle to have it connect to devices.
+    /// A handle to have it connect to devices, and end the sessions of clients.
     pub fn handle(&self) -> DtlsHandle {
         self.handle.clone()
     }
@@ -327,6 +362,13 @@ impl DtlsServer {
                 }
             }
             Err(error) => drop(reply.send(Err(error))),
+        }
+    }
+
+    /// Ends the sessions with a certificate that was revoked. It looks at all of them, once for each change.
+    fn look_at_revoked(&mut self) {
+        if self.revoked.take() {
+            self.sessions.end_revoked();
         }
     }
 
@@ -447,6 +489,7 @@ impl ServerTransport for DtlsServer {
 
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, DtlsPeer)> {
         loop {
+            self.look_at_revoked();
             self.tell_connected();
             self.flush().await;
             if let Some((from, data)) = self.sessions.poll_received() {
@@ -468,7 +511,13 @@ impl ServerTransport for DtlsServer {
                     let now = Instant::now().into_std();
                     self.sessions.receive(from, datagram, now);
                 }
-                Some(connect) = self.connects.recv() => self.connect(connect),
+                Some(command) = self.commands.recv() => match command {
+                    Command::Connect(connect) => self.connect(connect),
+                    Command::EndSession(identity, reply) => {
+                        let _ = reply.send(self.sessions.end_session_of(identity));
+                    }
+                },
+                () = self.revoked.wait() => {}
                 () = timeout => {}
             }
             // Also when datagrams come without a break.
@@ -477,6 +526,7 @@ impl ServerTransport for DtlsServer {
     }
 
     async fn send(&mut self, to: &DtlsPeer, datagram: &[u8]) -> io::Result<()> {
+        self.look_at_revoked();
         let now = Instant::now().into_std();
         self.sessions.send(to, datagram, now)?;
         self.flush().await;

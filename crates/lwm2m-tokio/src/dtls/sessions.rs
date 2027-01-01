@@ -20,7 +20,8 @@ use lwm2m_core::dtls::records;
 use super::{
     DtlsConfig, DtlsCredentials, DtlsPeer,
     calls::Call,
-    credentials::{Claim, Clients, Identity},
+    credentials::{Claim, Clients, Identity, InSession},
+    revoked::{Relied, RevokedCertificates},
     session::{
         MAX_DATAGRAM, Output, Own, SERVER_HANDSHAKE_TIMEOUT, Session, Setup, configure,
         suites_with_cbc,
@@ -89,6 +90,9 @@ pub struct Sessions {
     /// Of the sessions that were given up, by the address of the client, which has none since.
     farewells: BTreeMap<UdpPeer, Farewell>,
     pub(super) timers: BTreeSet<(Instant, Timer)>,
+    /// The clients whose session was ended while there were handshakes, and how many handshakes there had been
+    /// then. One of those may have asked for the credentials before.
+    shut_out: Vec<(Identity, u64)>,
     /// How many handshakes there were. Each has its number, and so has the session it becomes.
     pub(super) count: u64,
     pub(super) send: VecDeque<(UdpPeer, Vec<u8>)>,
@@ -172,16 +176,30 @@ impl Trust {
         }
         let has_own = own.raw_public_key.is_some() || own.certificate.is_some();
         let shown = has_own.then(|| (own.clone(), clients.clone() as Arc<dyn PeerVerifier>));
-        let mut setup = Setup::new(config, shown);
-        setup.relied = clients.relied().cloned();
         Self {
-            setup,
+            setup: Setup::new(config, shown),
             clients,
             own,
             suites,
             has_pre_shared_keys,
             store,
         }
+    }
+}
+
+impl Trust {
+    /// What decides in the next handshake, and what its session then relies on, if there is a list of what was
+    /// revoked.
+    pub fn in_session(&self) -> (Arc<dyn PeerVerifier>, Option<Relied>) {
+        let clients = self.clients.clone();
+        let Some(relied) = clients.revoked().cloned().map(Relied::new) else {
+            return (clients, None);
+        };
+        let in_session = InSession {
+            clients,
+            relied: relied.clone(),
+        };
+        (Arc::new(in_session), Some(relied))
     }
 }
 
@@ -269,6 +287,7 @@ impl Sessions {
             by_identity: BTreeMap::new(),
             farewells: BTreeMap::new(),
             timers: BTreeSet::new(),
+            shut_out: Vec::new(),
             count: 0,
             send: VecDeque::new(),
             received: VecDeque::new(),
@@ -480,6 +499,42 @@ impl Sessions {
         self.end(peer.session, true);
     }
 
+    /// Ends the session of the client with this identity, and tells it. A handshake with it that has begun comes
+    /// to nothing. Gives whether there was a session.
+    pub fn end_session_of(&mut self, identity: Identity) -> bool {
+        let number = self.by_identity.get(&identity).copied();
+        if let Some(number) = number {
+            self.drop_received(number);
+            self.end(number, true);
+        }
+        self.forget_shut_out();
+        if !(self.handshakes.is_empty() && self.calls.is_empty()) {
+            self.shut_out.retain(|(other, _)| *other != identity);
+            self.shut_out.push((identity, self.count));
+        }
+        number.is_some()
+    }
+
+    /// Forgets whom no handshake of before is left of.
+    fn forget_shut_out(&mut self) {
+        if !self.shut_out.is_empty() {
+            let handshakes = self.handshakes.values().map(|handshake| handshake.number);
+            let first = handshakes
+                .chain(self.calls.values().map(Call::number))
+                .min();
+            (self.shut_out).retain(|(_, last)| first.is_some_and(|first| first <= *last));
+        }
+    }
+
+    /// The list of what was revoked, for those with certificates.
+    pub fn revoked(&self) -> Option<&RevokedCertificates> {
+        self.trust.as_ref()?.clients.revoked()
+    }
+
+    fn drop_received(&mut self, number: u64) {
+        self.received.retain(|(peer, _)| peer.session != number);
+    }
+
     /// Ends this session, and tells the client until it has another, as it may not hear anything now.
     /// The client may only wait in it, and would not notice.
     pub fn give_up(&mut self, peer: &DtlsPeer, now: Instant) {
@@ -546,12 +601,12 @@ impl Sessions {
     }
 
     /// Ends every session whose peer has shown a certificate that was revoked since, and forgets what has come
-    /// in it. A handshake where that is so can go on, and is then a session to end.
+    /// in it. A handshake where that is so can go on, and comes to nothing.
     pub fn end_revoked(&mut self) {
         let sessions = self.sessions.iter();
         let sessions = sessions.filter(|(_, established)| established.session.is_revoked());
         for number in sessions.map(|(number, _)| *number).collect::<Vec<_>>() {
-            self.received.retain(|(peer, _)| peer.session != number);
+            self.drop_received(number);
             self.end(number, true);
         }
     }
@@ -648,7 +703,13 @@ impl Sessions {
 
     /// Begins a handshake with a client that is at this address.
     fn start(&mut self, from: UdpPeer, hello: &VerifiedClientHello, trust: &Trust, now: Instant) {
-        let Ok((session, output)) = Session::server(&trust.setup, hello, now) else {
+        let started = match trust.in_session() {
+            (verifier, Some(relied)) => {
+                Session::server(&trust.setup.of_session(verifier, relied), hello, now)
+            }
+            (_, None) => Session::server(&trust.setup, hello, now),
+        };
+        let Ok((session, output)) = started else {
             return;
         };
         self.drop_handshake(&from);
@@ -756,6 +817,15 @@ impl Sessions {
             mut session,
             claim: Claim { identity, endpoint },
         } = made;
+        // What it was let in for may not count any more.
+        let is_shut_out =
+            (self.shut_out.iter()).any(|(other, last)| *other == identity && number <= *last);
+        self.forget_shut_out();
+        if is_shut_out || session.is_revoked() {
+            let send = output.send.into_iter().chain(session.close());
+            self.send.extend(send.map(|sent| (from, sent)));
+            return None;
+        }
         // This one takes the place of the client's last session, and of the address's. When the
         // client has started it they are not told, as it is not there any more.
         let tell = session.is_client();

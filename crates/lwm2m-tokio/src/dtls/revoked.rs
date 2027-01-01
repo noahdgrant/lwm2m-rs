@@ -19,8 +19,9 @@ use super::{Certificate, DtlsError};
 /// What tells a certificate from others, as an authority that revokes it would say it.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Name {
-    /// Who signed it, in DER, and its serial number without the zeros before it.
-    Serial(Vec<u8>, Vec<u8>),
+    /// The SHA-256 of who signed it, in DER, and its serial number without the zeros before it. Each session
+    /// has some of these, so they are short.
+    Serial([u8; 32]),
     /// The SHA-256 of its SubjectPublicKeyInfo.
     PublicKey([u8; 32]),
 }
@@ -28,8 +29,9 @@ pub enum Name {
 impl Name {
     fn of_serial(issuer: &Issuer, number: &[u8]) -> Option<Self> {
         let zeros = number.iter().take_while(|byte| **byte == 0).count();
-        let number = number.get(zeros..)?.to_vec();
-        Some(Self::Serial(issuer.to_der().ok()?, number))
+        let hash = Sha256::new().chain_update(issuer.to_der().ok()?);
+        let hash = hash.chain_update(number.get(zeros..)?);
+        Some(Self::Serial(hash.finalize().into()))
     }
 
     /// That of a key that is a SubjectPublicKeyInfo.
@@ -94,12 +96,13 @@ impl fmt::Debug for RevokedCertificate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hex = |bytes: &[u8]| super::raw::Hex(bytes).to_string();
         match &self.0 {
-            Name::Serial(issuer, number) => {
-                let issuer = Issuer::from_der(issuer);
-                let issuer = issuer.map(|issuer| issuer.to_string()).unwrap_or_default();
-                write!(f, "RevokedCertificate({issuer:?}, {})", hex(number))
+            Name::Serial(hash) => {
+                let hash = hex(hash);
+                write!(f, "RevokedCertificate(number, SHA-256 {hash})")
             }
-            Name::PublicKey(hash) => write!(f, "RevokedCertificate(SHA-256 {})", hex(hash)),
+            Name::PublicKey(hash) => {
+                write!(f, "RevokedCertificate(public key, SHA-256 {})", hex(hash))
+            }
         }
     }
 }
@@ -120,6 +123,9 @@ impl fmt::Debug for RevokedCertificate {
 ///   again, and the handshake fails. What follows is what a client does after any that failed: it tries again,
 ///   and an [`Endpoint`](crate::Endpoint) asks its bootstrap server for other credentials (LwM2M Transport
 ///   1.1.1, section 5.2.8.6).
+/// - A server does the same with its clients, when it has the list in
+///   [`with_certificate_authorities`](crate::DtlsCredentials::with_certificate_authorities): it refuses such a
+///   client, and ends the session that it has.
 ///
 /// Nobody can send a device other credentials when the certificate of its bootstrap server is revoked. They
 /// then have to come in another way, such as also with an update (the same section).
@@ -195,6 +201,36 @@ impl RevokedCertificates {
         async move {
             let _ = changes.changed().await;
             drop(list);
+        }
+    }
+}
+
+/// Whether a list has changed since it was last looked at, if there is one.
+pub struct Changes(Option<(RevokedCertificates, watch::Receiver<BTreeSet<Name>>)>);
+
+impl Changes {
+    pub fn of(list: Option<&RevokedCertificates>) -> Self {
+        // It keeps the list, so that there is always somebody who can change it.
+        Self(list.map(|list| (list.clone(), list.0.subscribe())))
+    }
+
+    /// Whether it has, which this says once for each time.
+    pub fn take(&mut self) -> bool {
+        let Some((_, changes)) = &mut self.0 else {
+            return false;
+        };
+        let has_changed = changes.has_changed().unwrap_or(false);
+        if has_changed {
+            changes.mark_unchanged();
+        }
+        has_changed
+    }
+
+    /// Ends once [`Self::take`] has something to say.
+    pub async fn wait(&self) {
+        match &self.0 {
+            Some((_, changes)) => drop(changes.clone().changed().await),
+            None => std::future::pending().await,
         }
     }
 }

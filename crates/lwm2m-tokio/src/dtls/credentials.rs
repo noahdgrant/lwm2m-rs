@@ -1,6 +1,6 @@
 //! Whom a server trusts, and who a client has proved to be.
 
-use std::{fmt, panic::AssertUnwindSafe, sync::Arc};
+use std::{collections::BTreeSet, fmt, panic::AssertUnwindSafe, sync::Arc};
 
 use dtls::{PeerRejected, PeerVerifier, PskResolver, crypto::Dtls12CipherSuite};
 
@@ -8,9 +8,9 @@ use super::{
     Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
     names::{Forms, ServerName},
     raw::Hex,
-    revoked::Relied,
+    revoked::{Name, Relied, RevokedCertificates},
     store::{DtlsSessionStore, Given},
-    trust::{Deciding, Shown, Verifier},
+    trust::{Shown, Verifier},
 };
 
 type FindKey = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
@@ -62,7 +62,7 @@ pub struct Owners {
     /// Those that lead to an authority.
     signed: AssertUnwindSafe<Option<(CertificateChecks, Box<FindOwner>)>>,
     /// The one there is, for a device that lets its bootstrap server connect to it.
-    server: Option<Deciding>,
+    server: Option<Verifier>,
 }
 
 impl DtlsCredentials {
@@ -98,9 +98,10 @@ impl DtlsCredentials {
     /// client has proved that it has the private key. Public keys are not secret, and whoever shows
     /// one learns from the answer whether the server knows it.
     ///
-    /// It is only asked in a handshake, also in one that goes on with an earlier session. When a key is removed, or gets another name, a session that
-    /// was made with it goes on as it was, until it ends by itself or the client does another
-    /// handshake.
+    /// It is only asked in a handshake, also in one that goes on with an earlier session. When a key is removed,
+    /// or gets another name, a session that was made with it goes on as it was, until it ends by itself or the
+    /// client does another handshake. [`DtlsHandle::end_session`](crate::DtlsHandle::end_session) ends it at
+    /// once.
     pub fn with_raw_public_keys(
         self,
         own: RawKeyPair,
@@ -153,8 +154,9 @@ impl DtlsCredentials {
     /// the certificate has been followed to the authority, so it can go by what is in it:
     /// [`Certificate::endpoint_name`] is the name that it says. `None` refuses the client. That is
     /// also how to refuse one that has been revoked, beside [`CertificateChecks::with_revoked`]: nothing here
-    /// asks the authority whether it still stands by a certificate. Both count from the next handshake of the
-    /// client on.
+    /// asks the authority whether it still stands by a certificate. `endpoints` is only asked in a handshake,
+    /// and [`DtlsHandle::end_session`](crate::DtlsHandle::end_session) ends the session that there is. The list
+    /// does both.
     ///
     /// ```
     /// use lwm2m_tokio::{Certificate, CertificateChecks, CertificateKeyPair, DtlsCredentials, DtlsError};
@@ -193,15 +195,14 @@ impl DtlsCredentials {
         }
     }
 
-    /// Takes the one server that a device knows, when that is the one that connects. It is for one
-    /// handshake.
+    /// Takes the one server that a device knows, when that is the one that connects.
     pub(super) fn with_server_certificate(
         mut self,
         own: CertificateKeyPair,
         server: Verifier,
     ) -> Self {
         self.certificate = Some(own);
-        self.owners.server = Some(server.of_session());
+        self.owners.server = Some(server);
         self
     }
 
@@ -318,6 +319,16 @@ impl Identity {
     }
 }
 
+impl From<DtlsIdentity<'_>> for Identity {
+    fn from(identity: DtlsIdentity<'_>) -> Self {
+        match identity {
+            DtlsIdentity::PreSharedKey(identity) => Self::PreSharedKey(identity.into()),
+            DtlsIdentity::RawPublicKey(key) => Self::RawPublicKey(key.into()),
+            DtlsIdentity::Certificate(certificate) => Self::Certificate(certificate.clone().into()),
+        }
+    }
+}
+
 /// Who a client is.
 #[derive(Clone)]
 pub struct Claim {
@@ -356,9 +367,12 @@ impl Clients {
         }
     }
 
-    /// What the session of a device with its server relies on.
-    pub fn relied(&self) -> Option<&Relied> {
-        self.owners.server.as_ref().map(|server| &server.relied)
+    /// The list that those with a certificate are compared with.
+    pub fn revoked(&self) -> Option<&RevokedCertificates> {
+        let signed = self.owners.signed.as_ref();
+        let server = self.owners.server.as_ref();
+        (server.and_then(Verifier::revoked))
+            .or_else(|| signed.and_then(|(checks, _)| checks.revoked()))
     }
 
     /// The key of this identity.
@@ -371,10 +385,10 @@ impl Clients {
 }
 
 impl Owners {
-    /// The endpoint name of the client that has shown this.
-    fn endpoint(&self, shown: &Shown) -> Result<String, PeerRejected> {
+    /// The endpoint name of the client that has shown this, and what that relies on.
+    fn endpoint(&self, shown: &Shown) -> Result<(String, BTreeSet<Name>), PeerRejected> {
         if let Some(server) = &self.server {
-            return server.check(shown).map(|()| String::new());
+            return Ok((String::new(), server.check(shown)?));
         }
         let signed = self.signed.as_ref();
         if let Some((checks, _)) = signed {
@@ -386,11 +400,12 @@ impl Owners {
                 Some((checks, _)) => checks.is_valid(&shown.own)?,
                 None => CertificateChecks::new().is_valid(&shown.own)?,
             }
-            return Ok(endpoint);
+            return Ok((endpoint, shown.names.clone()));
         }
         let (checks, endpoints) = signed.ok_or(PeerRejected::CertificateUnknown)?;
-        checks.follow_client(shown)?;
-        endpoints(&shown.own).ok_or(PeerRejected::AccessDenied)
+        let relied = checks.follow_client(shown)?;
+        let endpoint = endpoints(&shown.own).ok_or(PeerRejected::AccessDenied)?;
+        Ok((endpoint, &relied | &shown.names))
     }
 }
 
@@ -413,13 +428,32 @@ impl PeerVerifier for Clients {
     }
 
     fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
-        self.owners.endpoint(&Shown::read(chain)?).map(Some)
+        let (endpoint, _) = self.owners.endpoint(&Shown::read(chain)?)?;
+        Ok(Some(endpoint))
+    }
+}
+
+/// The same in one handshake, whose session then relies on what was shown in it.
+pub struct InSession {
+    pub clients: Arc<Clients>,
+    pub relied: Relied,
+}
+
+impl PeerVerifier for InSession {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
+        self.clients.verify_raw_public_key(public_key)
+    }
+
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        let (endpoint, relied) = self.clients.owners.endpoint(&Shown::read(chain)?)?;
+        self.relied.set(relied);
+        Ok(Some(endpoint))
     }
 }
 
 /// Takes a device to be the one that the server connects to, and no other that it knows.
 pub struct Expected {
-    pub clients: Arc<Clients>,
+    pub clients: Arc<dyn PeerVerifier>,
     pub endpoint: Arc<str>,
     /// What the certificate has to have, if the endpoint name is a DNS name.
     pub name: Option<ServerName>,

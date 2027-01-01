@@ -5,6 +5,7 @@ use lwm2m_core::bootstrap::{CertificateUsage, Matching};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use sha2::{Digest, Sha256};
 
+use super::super::{DtlsIdentity, revoked::Changes};
 use super::{
     authorities::{certificate, chain, client_says, device, parts, server, server_says},
     raw_public_keys::HERE,
@@ -387,9 +388,9 @@ fn a_device_ends_all_that_a_server_with_a_revoked_certificate_has_begun() {
     }
 }
 
-/// The server asks again for a session of before. One that is open goes on.
+/// The server asks again for a session of before, and ends those that are open.
 #[test]
-fn a_server_refuses_a_client_whose_certificate_was_revoked_in_each_handshake() {
+fn a_server_has_no_session_with_a_client_whose_certificate_was_revoked() {
     let now = Instant::now();
     let shown = chain(&device().numbered(4), &middle());
     let all = [shown.clone(), vec![root().as_der().to_vec()]].concat();
@@ -400,20 +401,177 @@ fn a_server_refuses_a_client_whose_certificate_was_revoked_in_each_handshake() {
         let expected = ServerCertificate::exactly(certificate(self::shown()[0].clone()));
         let setup = setup(expected, &RevokedCertificates::new());
         let mut first = Device::start(HERE, &setup, now);
-        let peer = connect(&mut server, &mut first, now);
+        connect(&mut server, &mut first, now);
+        // It goes on with the first session.
+        let mut second = again(ELSEWHERE, &setup, &first, now);
+        let peer = connect(&mut server, &mut second, now);
+        assert!(second.session.is_resumed());
+        // What is revoked beside it changes nothing.
+        list.add(RevokedCertificate::new(&name("middle"), &[99]).unwrap());
+        server.end_revoked();
+        assert!(works(&mut server, &mut second, &peer, now));
 
         list.add(revoked);
         assert_eq!(server_says(checks(&list), &shown), Err(CertificateRevoked));
         for mut next in [
-            again(ELSEWHERE, &setup, &first, now),
-            Device::start(ELSEWHERE, &setup, now),
+            again(HERE, &setup, &second, now),
+            Device::start(HERE, &setup, now),
         ] {
             exchange(&mut server, &mut next, now);
             assert!(!next.connected);
             assert_eq!(super::raw_public_keys::alert(&next), Some(44));
         }
-        assert!(works(&mut server, &mut first, &peer, now));
+        // What it has sent before, and nobody has read, goes too.
+        second.send(b"up", now);
+        for datagram in second.take_sent() {
+            server.receive(second.address, &datagram, now);
+        }
+        server.end_revoked();
+        assert!(server.is_empty());
+        assert!(server.send(&peer, b"down", now).is_err());
+        exchange(&mut server, &mut second, now);
+        assert!(second.closed);
     }
+}
+
+/// Has the two talk, and does this to the server before it gets the datagram with this number. Gives whether
+/// there were as many.
+fn with_change(
+    server: &mut Sessions,
+    device: &mut Device,
+    at: usize,
+    now: Instant,
+    mut change: impl FnMut(&mut Sessions),
+) -> bool {
+    let mut count = 0;
+    loop {
+        let sent = device.take_sent();
+        if sent.is_empty() {
+            return count > at;
+        }
+        for datagram in sent {
+            if count == at {
+                change(server);
+            }
+            count += 1;
+            server.receive(device.address, &datagram, now);
+        }
+        for (_, datagram) in take_sent(server) {
+            device.receive(&datagram, now);
+        }
+    }
+}
+
+/// However far the two are.
+#[test]
+fn no_session_comes_of_a_handshake_in_which_the_certificate_of_the_client_was_revoked() {
+    let now = Instant::now();
+    let leaf = certificate(chain(&device().numbered(4), &middle())[0].clone());
+    let setup = setup(
+        ServerCertificate::exactly(certificate(shown()[0].clone())),
+        &RevokedCertificates::new(),
+    );
+    let mut connected = [0, 0];
+    for is_resumed in [false, true] {
+        for at in 0.. {
+            let list = RevokedCertificates::new();
+            let mut server = sessions(&list, now);
+            let mut device = Device::start(HERE, &setup, now);
+            if is_resumed {
+                connect(&mut server, &mut device, now);
+                server.close();
+                take_sent(&mut server);
+                device = again(HERE, &setup, &device, now);
+            }
+            let is_changed = with_change(&mut server, &mut device, at, now, |server| {
+                list.add(RevokedCertificate::of(&leaf).unwrap());
+                server.end_revoked();
+            });
+            if !is_changed {
+                assert!(!server.is_empty() && at > 1);
+                assert_eq!(device.session.is_resumed(), is_resumed);
+                break;
+            }
+            assert!(server.is_empty(), "{at}");
+            assert_eq!(device.connected, device.closed, "{at}");
+            connected[usize::from(is_resumed)] += usize::from(device.connected);
+        }
+    }
+    // The server asks for the list with the first message when it goes on with a session, and with the last
+    // ones when it does not.
+    assert_eq!(connected, [0, 1]);
+}
+
+/// The application takes the key away, and then ends the session. A handshake may have asked for it before.
+#[test]
+fn no_session_comes_of_a_handshake_with_a_client_whose_session_was_ended() {
+    let now = Instant::now();
+    let end = |server: &mut Sessions, identity: &str| {
+        server.end_session_of(DtlsIdentity::PreSharedKey(identity.as_bytes()).into())
+    };
+    let setup = configuration("device", &KEY, None);
+    let mut shut_out = 0;
+    for at in 0.. {
+        let mut server = super::server(DtlsConfig::default(), now);
+        let mut device = Device::start(HERE, &setup, now);
+        let mut has_begun = false;
+        let is_changed = with_change(&mut server, &mut device, at, now, |server| {
+            has_begun = !server.is_empty();
+            assert!(!end(server, "device"));
+        });
+        // One that begins afterwards has asked afterwards.
+        assert_eq!(server.is_empty(), has_begun, "{at}");
+        assert_eq!(device.closed, device.connected && has_begun, "{at}");
+        shut_out += usize::from(has_begun);
+        if !is_changed {
+            break;
+        }
+        // It is not for longer than that.
+        let mut next = Device::start(HERE, &setup, now);
+        let peer = connect(&mut server, &mut next, now);
+        assert!(works(&mut server, &mut next, &peer, now));
+
+        // Nor is it for anybody else.
+        let mut server = super::server(DtlsConfig::default(), now);
+        let mut device = Device::start(HERE, &setup, now);
+        with_change(&mut server, &mut device, at, now, |server| {
+            assert!(!end(server, "other"));
+        });
+        assert!(device.connected && !device.closed && !server.is_empty());
+    }
+    assert!(shut_out > 0);
+
+    // One that began before is still under way, which is no reason to keep out a handshake that began after.
+    let mut server = super::server(DtlsConfig::default(), now);
+    let mut slow = Device::start(ELSEWHERE, &setup, now);
+    for _ in 0..2 {
+        for datagram in slow.take_sent() {
+            server.receive(slow.address, &datagram, now);
+        }
+        for (_, datagram) in take_sent(&mut server) {
+            slow.receive(&datagram, now);
+        }
+    }
+    assert!(!server.is_empty() && !end(&mut server, "device"));
+    let mut next = Device::start(HERE, &setup, now);
+    connect(&mut server, &mut next, now);
+    exchange(&mut server, &mut slow, now);
+    assert!(slow.connected && slow.closed);
+}
+
+#[test]
+fn a_change_of_the_list_is_seen_once() {
+    let list = RevokedCertificates::new();
+    let mut changes = Changes::of(Some(&list));
+    assert!(!changes.take());
+    for number in [1, 2] {
+        list.add(RevokedCertificate::new(&name("middle"), &[number]).unwrap());
+    }
+    assert!(changes.take());
+    assert!(!changes.take());
+    list.replace([]);
+    assert!(changes.take() && !changes.take());
+    assert!(!Changes::of(None).take());
 }
 
 /// A server that knows a certificate, and has the list for others.
@@ -434,17 +592,15 @@ fn a_server_refuses_a_revoked_certificate_that_it_knows() {
 }
 
 #[test]
-fn what_is_revoked_can_be_read_in_a_log() {
+fn what_is_revoked_can_be_told_apart_in_a_log() {
     let [by_number, by_key] = both(&certificate(shown()[0].clone()));
-    assert_eq!(
-        format!("{by_number:?}"),
-        "RevokedCertificate(\"CN=middle\", 05)"
-    );
-    let by_key = format!("{by_key:?}");
-    assert!(
-        by_key.starts_with("RevokedCertificate(SHA-256 "),
-        "{by_key}"
-    );
+    for (revoked, start) in [
+        (&by_number, "RevokedCertificate(number, SHA-256 "),
+        (&by_key, "RevokedCertificate(public key, SHA-256 "),
+    ] {
+        let text = format!("{revoked:?}");
+        assert!(text.starts_with(start), "{text}");
+    }
     let list = RevokedCertificates::default();
     list.add(by_number.clone());
     list.add(by_number);

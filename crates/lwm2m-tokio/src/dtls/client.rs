@@ -300,7 +300,7 @@ impl DtlsConnector {
     /// The list of what was revoked, if it goes by certificates.
     pub(super) fn revoked(&self) -> Option<&RevokedCertificates> {
         match &self.proof {
-            Proof::Certificate(_, server) => Some(server.revoked()),
+            Proof::Certificate(_, server) => server.revoked(),
             _ => None,
         }
     }

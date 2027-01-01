@@ -247,10 +247,20 @@ impl Setup {
                 let server = server.of_session();
                 Self {
                     server_name,
-                    relied: Some(server.relied.clone()),
+                    relied: server.relied.clone(),
                     ..Self::new(config, Some((own, Arc::new(server))))
                 }
             }
+        }
+    }
+
+    /// The same for one session, in which this decides on what the peer shows, and keeps what that relies on.
+    pub fn of_session(&self, verifier: Arc<dyn PeerVerifier>, relied: Relied) -> Self {
+        let own = self.own.as_ref().map(|(own, _)| (own.clone(), verifier));
+        Self {
+            own,
+            relied: Some(relied),
+            ..self.clone()
         }
     }
 

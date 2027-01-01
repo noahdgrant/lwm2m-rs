@@ -35,7 +35,8 @@ type Clock = dyn Fn() -> Option<SystemTime> + Send + Sync;
 pub struct CertificateChecks {
     authorities: Vec<Certificate>,
     clock: Arc<AssertUnwindSafe<Box<Clock>>>,
-    revoked: RevokedCertificates,
+    /// Without a list nothing of it has to be kept for a session.
+    revoked: Option<RevokedCertificates>,
 }
 
 impl CertificateChecks {
@@ -44,7 +45,7 @@ impl CertificateChecks {
         Self {
             authorities: Vec::new(),
             clock: Arc::new(AssertUnwindSafe(Box::new(|| Some(SystemTime::now())))),
-            revoked: RevokedCertificates::new(),
+            revoked: None,
         }
     }
 
@@ -116,10 +117,24 @@ impl CertificateChecks {
     /// client and its sessions is in the documentation of [`RevokedCertificates`].
     ///
     /// In [`DtlsCredentials::with_certificate_authorities`](crate::DtlsCredentials::with_certificate_authorities)
-    /// it only counts in handshakes, also in those that go on with an earlier session. A session that a client
-    /// has then goes on.
+    /// it counts for the clients of a server in the same way: in each handshake, also in one that goes on with an
+    /// earlier session, and for the sessions that they have, which end when the list changes. A client is told
+    /// so once. Its registration stays until its lifetime is over, unless the application
+    /// [removes](crate::Server::remove) it. A request that waits for its answer fails as with any client that has
+    /// gone: when its time is over, or at once when the registration is removed. It counts there for clients
+    /// that the application knows by [`with_certificates`](crate::DtlsCredentials::with_certificates) too, if the
+    /// server has both.
     pub fn with_revoked(self, revoked: RevokedCertificates) -> Self {
+        let revoked = Some(revoked);
         Self { revoked, ..self }
+    }
+
+    pub(super) fn revoked(&self) -> Option<&RevokedCertificates> {
+        self.revoked.as_ref()
+    }
+
+    fn refuse(&self, names: &BTreeSet<Name>) -> Result<(), PeerRejected> {
+        self.revoked().map_or(Ok(()), |list| list.refuse(names))
     }
 
     /// Since the Unix epoch. No certificate is valid without it.
@@ -133,19 +148,19 @@ impl CertificateChecks {
         certificate.is_valid_at(self.now()?)
     }
 
-    /// Whether the certificate of a client leads to one of the authorities, and may say who it is.
-    pub(super) fn follow_client(&self, shown: &Shown) -> Result<(), PeerRejected> {
+    /// Whether the certificate of a client leads to one of the authorities, and may say who it is. Gives what
+    /// that relies on beside what was shown.
+    pub(super) fn follow_client(&self, shown: &Shown) -> Result<BTreeSet<Name>, PeerRejected> {
         let malformed = |_| PeerRejected::BadCertificate;
         let own = shown.own.read().map_err(malformed)?;
         self.follow(shown, &self.anchors(), Peer::Client, |_, forms| {
             known(names::endpoint_names_count(&own, forms))
         })
-        .map(drop)
     }
 
     /// Whether nothing that a peer has shown was revoked. It can be there and not be needed.
     pub(super) fn refuse_revoked(&self, shown: &Shown) -> Result<(), PeerRejected> {
-        self.revoked.refuse(&shown.names)
+        self.refuse(&shown.names)
     }
 
     fn anchors(&self) -> Vec<Anchor<'_>> {
@@ -165,7 +180,7 @@ impl CertificateChecks {
             // The last one may not have been shown.
             let names = through.last().map(|last| Name::all_of(last.as_der()));
             let names = names.into_iter().flatten().collect();
-            self.revoked.refuse(&names)?;
+            self.refuse(&names)?;
             accept(through, forms)?;
             relied.set(names);
             Ok(())
@@ -207,7 +222,7 @@ pub struct Shown {
     pub own: Certificate,
     others: Vec<Certificate>,
     /// What tells each of them from others, also of those that cannot be used here.
-    names: BTreeSet<Name>,
+    pub names: BTreeSet<Name>,
 }
 
 impl Shown {
@@ -467,8 +482,8 @@ impl Verifier {
         }
     }
 
-    pub fn revoked(&self) -> &RevokedCertificates {
-        &self.expected.checks.revoked
+    pub fn revoked(&self) -> Option<&RevokedCertificates> {
+        self.expected.checks.revoked()
     }
 
     /// The name to ask the server for (RFC 6066, section 3).
@@ -478,7 +493,7 @@ impl Verifier {
 
     /// What decides in one handshake, and what its session then relies on.
     pub fn of_session(self) -> Deciding {
-        let relied = Relied::new(self.expected.checks.revoked.clone());
+        let relied = self.revoked().cloned().map(Relied::new);
         Deciding {
             verifier: self,
             relied,
@@ -486,7 +501,7 @@ impl Verifier {
     }
 
     /// Gives all that this relies on.
-    fn check(&self, shown: &Shown) -> Result<BTreeSet<Name>, PeerRejected> {
+    pub fn check(&self, shown: &Shown) -> Result<BTreeSet<Name>, PeerRejected> {
         let ServerCertificate {
             usage,
             stored,
@@ -539,7 +554,7 @@ impl Verifier {
                     _ => None,
                 };
                 let key = key.into_iter().collect();
-                checks.revoked.refuse(&key)?;
+                checks.refuse(&key)?;
                 let accept = |_: &[&Certificate], forms| has_name(forms);
                 let relied = checks.follow(shown, &anchors, Peer::Server, accept);
                 relied.map(|relied| &relied | &key)
@@ -559,19 +574,15 @@ impl Verifier {
 /// A [`Verifier`] in one handshake.
 pub struct Deciding {
     verifier: Verifier,
-    pub relied: Relied,
-}
-
-impl Deciding {
-    pub fn check(&self, shown: &Shown) -> Result<(), PeerRejected> {
-        let relied = self.verifier.check(shown)?;
-        self.relied.set(relied);
-        Ok(())
-    }
+    pub relied: Option<Relied>,
 }
 
 impl PeerVerifier for Deciding {
     fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
-        self.check(&Shown::read(chain)?).map(|()| None)
+        let relied = self.verifier.check(&Shown::read(chain)?)?;
+        if let Some(kept) = &self.relied {
+            kept.set(relied);
+        }
+        Ok(None)
     }
 }
