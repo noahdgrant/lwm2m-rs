@@ -547,8 +547,9 @@ impl<F: Firmware> FirmwareUpdate<F> {
     /// may be gone. Work that the object does not wait for any more changes nothing.
     ///
     /// An install that fails leaves the package where it is, so that the server can try again, and
-    /// the result is [`Failure::UpdateFailed`]. Only with [`Failure::IntegrityCheckFailed`] is it
-    /// gone. An install that worked without a restart is `Ok`.
+    /// the result is [`Failure::UpdateFailed`], or [`Failure::IntegrityCheckFailed`] if it is that. The
+    /// state is [`State::Downloaded`] again (LwM2M Core 1.1.1, appendix E.6), **so check the package
+    /// each time, also one that has failed**. An install that worked without a restart is `Ok`.
     pub fn finished(
         &mut self,
         work: Work,
@@ -600,11 +601,13 @@ impl<F: Firmware> FirmwareUpdate<F> {
                 self.forget_package();
                 self.result = UpdateResult::Success;
             }
-            // The table of the resources says that the package is still there, and the figure
-            // allows it.
-            (Task::Install, Err(failure)) if failure != Failure::IntegrityCheckFailed => {
+            // The table of the resources says so, whatever the reason.
+            (Task::Install, Err(failure)) => {
                 self.state = State::Downloaded;
-                self.result = UpdateResult::Failed(Failure::UpdateFailed);
+                self.result = UpdateResult::Failed(match failure {
+                    Failure::IntegrityCheckFailed => failure,
+                    _ => Failure::UpdateFailed,
+                });
             }
             (_, Err(failure)) => {
                 self.forget_package();

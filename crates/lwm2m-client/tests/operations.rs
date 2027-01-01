@@ -3132,6 +3132,30 @@ fn the_device_object_has_what_it_is_given() {
 
 /// LwM2M Core 1.1.1, appendix E.4.
 #[test]
+fn a_voltage_and_a_current_are_of_a_power_source_with_the_same_instance() {
+    let mut device = Device::default();
+    device.power_sources = BTreeMap::from([(0, 1), (3, 5)]);
+    device.power_source_voltages = BTreeMap::from([(1, 3300), (3, 5000)]);
+    device.power_source_currents = BTreeMap::from([(1, 20)]);
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    assert_eq!(text(&peer.get("/3/0/7/3")), "5000");
+    for path in ["/3/0/7/1", "/3/0/8", "/3/0/8/1"] {
+        assert_eq!(code(&peer.get(path)), "4.04", "{path}");
+    }
+}
+
+/// LwM2M Core 1.1.1, appendix E.4.
+#[test]
+fn a_server_can_have_the_device_go_back_to_how_it_left_the_factory() {
+    let mut device = Device::default();
+    device.can_factory_reset = true;
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    assert_eq!(peer.execute("/3/0/5", ""), "2.04");
+    assert_eq!(peer.events(), [Event::Executed(Device::FACTORY_RESET)]);
+}
+
+/// LwM2M Core 1.1.1, appendix E.4.
+#[test]
 fn an_error_of_the_device_keeps_its_instance_until_it_is_gone() {
     let mut device = Device::default();
     device.errors = BTreeMap::from([(0, 2), (1, 5), (4, 7)]);

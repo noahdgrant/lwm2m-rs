@@ -32,7 +32,7 @@ One page more, [OMA test cases](conformance/oma-tests.md), has no rules of a tex
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 70 | 15 | 0 | 11 | 0 |
+| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 73 | 13 | 0 | 10 | 0 |
 | [Core 1.1.1](conformance/core.md) | 292 | 246 | 28 | 1 | 17 | 0 |
 | [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 30 | 5 | 0 | 0 | 0 |
 | [OMA test cases](conformance/oma-tests.md) | 144 | 96 | 13 | 0 | 35 | 0 |
@@ -44,7 +44,7 @@ One page more, [OMA test cases](conformance/oma-tests.md), has no rules of a tex
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 23 | 4 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 79 | 15 | 2 | 16 | 0 |
-| All | 1004 | 752 | 115 | 12 | 125 | 7 |
+| All | 1004 | 755 | 113 | 12 | 124 | 7 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". On the page of RFC 7925 each has one. What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -303,7 +303,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Server | OBJ-002-S-M | OBJ-002-S-M | Yes | `the_account_of_a_server_is_written_whole_in_the_format_the_client_prefers`, `each_operation_is_sent_and_answered_as_the_specification_has_it` |
 | Device | OBJ-004-S-M | OBJ-004-S-M | Yes | `each_operation_is_sent_and_answered_as_the_specification_has_it`, `the_types_of_values_come_from_the_model` |
 | Access Control, Connectivity Monitoring, Location, Connectivity Statistics | OBJ-003-S-O, OBJ-005-S-O, OBJ-007-S-O, OBJ-008-S-O | OBJ-003-S-O, OBJ-005-S-O, OBJ-007-S-O, OBJ-008-S-O | Yes | `the_values_of_each_object_of_the_specification_have_their_types`. The server takes any object, and knows the types of the resources of these. |
-| Firmware Update | OBJ-006-S-O | OBJ-006-S-O | Yes | `a_push_ends_when_a_bootstrap_takes_its_server_away_or_the_endpoint_ends`, `a_package_goes_to_the_bootloader_whatever_the_time_it_takes`. The application writes the Package URI (`/5/0/1`), so it is the one that must not send a URI with a protocol that the client does not have, which the client says in `/5/0/8` (Core E.6). |
+| Firmware Update | OBJ-006-S-O | OBJ-006-S-O | Yes | `a_push_ends_when_a_bootstrap_takes_its_server_away_or_the_endpoint_ends`, `a_package_goes_to_the_bootloader_whatever_the_time_it_takes`. A Package URI (`/5/0/1`) with a protocol that the client does not have, as it has said in `/5/0/8`, is not sent (`a_package_uri_has_no_protocol_that_the_device_is_known_not_to_have`). |
 | OSCORE | – | OBJ-009-S-O | No | No OSCORE. |
 
 ## Bootstrap server

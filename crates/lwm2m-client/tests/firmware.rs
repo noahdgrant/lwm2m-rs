@@ -880,20 +880,20 @@ fn an_update_that_is_being_installed_goes_on() {
 }
 
 #[test]
-fn an_install_that_fails_leaves_the_package_unless_it_is_broken() {
+fn an_install_that_fails_leaves_the_package() {
     let failures = [
-        (Failure::UpdateFailed, is("2", "8"), 0),
-        (Failure::NoSpace, is("2", "8"), 0),
-        (Failure::IntegrityCheckFailed, is("0", "5"), 1),
+        (Failure::UpdateFailed, is("2", "8")),
+        (Failure::NoSpace, is("2", "8")),
+        (Failure::IntegrityCheckFailed, is("2", "5")),
     ];
-    for (failure, state, discards) in failures {
+    for (failure, state) in failures {
         let mut objects = objects();
         let mut peer = Peer::new(&mut objects);
         peer.push(&image(100), OPAQUE, &mut objects);
         objects.2.firmware.next = Some(Progress::Failed(failure));
         assert_eq!(peer.update(&mut objects), "2.04");
         assert_eq!(peer.state(&mut objects), state);
-        assert_eq!(objects.2.firmware.discards, discards);
+        assert_eq!(objects.2.firmware.discards, 0);
     }
 }
 

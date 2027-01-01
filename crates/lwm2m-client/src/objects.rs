@@ -856,9 +856,10 @@ pub struct Device {
     pub can_factory_reset: bool,
     /// Available Power Sources (6): the kind of each, from 0 to 7, by an ID of the application's.
     pub power_sources: BTreeMap<u16, i64>,
-    /// Power Source Voltage (7), in mV, by the ID of the power source.
+    /// Power Source Voltage (7), in mV, by the ID of the power source. One without a source of the same ID
+    /// is not there for a server, as it would not know what it is about (LwM2M Core 1.1.1, appendix E.4).
     pub power_source_voltages: BTreeMap<u16, i64>,
-    /// Power Source Current (8), in mA, by the ID of the power source.
+    /// Power Source Current (8), in mA, by the ID of the power source, as the voltage.
     pub power_source_currents: BTreeMap<u16, i64>,
     /// Battery Level (9), in percent.
     pub battery_level: Option<u8>,
@@ -1010,14 +1011,19 @@ impl Device {
             let copied = numbers.iter().map(|(id, number)| (*id, *number));
             (!numbers.is_empty()).then(|| copied.collect::<Contents>())
         };
+        let of_sources = |given: &BTreeMap<u16, i64>| {
+            let mut given = given.clone();
+            given.retain(|id, _| self.power_sources.contains_key(id));
+            numbers(&given)
+        };
         match resource {
             0 => text(&self.manufacturer),
             1 => text(&self.model_number),
             2 => text(&self.serial_number),
             3 => text(&self.firmware_version),
             6 => numbers(&self.power_sources),
-            7 => numbers(&self.power_source_voltages),
-            8 => numbers(&self.power_source_currents),
+            7 => of_sources(&self.power_source_voltages),
+            8 => of_sources(&self.power_source_currents),
             9 => number(self.battery_level.map(i64::from)),
             10 => number(self.memory_free.map(i64::from)),
             11 if self.errors.is_empty() => Some([(0, 0i64)].into_iter().collect()),
