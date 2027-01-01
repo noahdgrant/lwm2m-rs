@@ -787,6 +787,18 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         self.tell(|endpoint, objects, now| endpoint.keep_account_for(left, objects, now));
     }
 
+    /// Says which servers the device has registered with since its last bootstrap, for a device that has
+    /// restarted since: their Initial Registration Delay Timer does not count any more. Call it before
+    /// [`start`](Self::start).
+    ///
+    /// The application stores the ID of each that it gets
+    /// [`Event::Registered`](lwm2m_client::Event::Registered) of, and deletes them all when the `store`
+    /// of [`run`](Self::run) gets what a bootstrap changes:
+    /// [`lwm2m_client::endpoint::Endpoint::keep_registered`].
+    pub fn keep_registered(&self, short_server_ids: &[u16]) {
+        self.tell(|endpoint, _, _| endpoint.keep_registered(short_server_ids));
+    }
+
     /// Sends an Update to each server that it is registered with, even if nothing changed.
     pub fn update(&self) {
         self.tell(|endpoint, objects, now| endpoint.update(objects, now));

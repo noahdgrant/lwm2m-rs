@@ -2094,6 +2094,77 @@ fn the_initial_delay_is_over_with_the_first_registration() {
 }
 
 #[test]
+fn the_initial_delay_counts_after_a_restart_only_for_servers_not_registered_with_since_the_bootstrap()
+ {
+    let after = |registered: Option<&[u16]>| {
+        let mut world = World::new().without_bootstrap_server();
+        for id in 1..=2 {
+            world = world.server(id, Accept, |server| server.registration_delay = Some(30));
+        }
+        if let Some(registered) = registered {
+            world.endpoint.keep_registered(registered);
+        }
+        let mut world = world.start();
+        world.run(1);
+        world.log()
+    };
+    // What comes from the factory was never registered with.
+    assert_eq!(after(None), ["30 register 1", "30 register 2"]);
+    assert_eq!(after(Some(&[])), ["30 register 1", "30 register 2"]);
+    assert_eq!(after(Some(&[2])), ["0 register 2", "30 register 1"]);
+    assert_eq!(after(Some(&[1, 2, 9])), ["0 register 1", "0 register 2"]);
+}
+
+#[test]
+fn the_initial_delay_does_not_count_when_the_application_starts_it_again() {
+    let mut world = World::new()
+        .without_bootstrap_server()
+        .server(1, Accept, |server| server.registration_delay = Some(30))
+        .start();
+    world.run(1);
+    world.log();
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.settle();
+    assert_eq!(world.log(), ["60 register 1"]);
+    // It has given the device other accounts.
+    world.endpoint.keep_registered(&[]);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.settle();
+    world.run(1);
+    assert_eq!(world.log(), ["90 register 1"]);
+}
+
+#[test]
+fn the_initial_delay_counts_again_after_a_bootstrap_that_succeeds() {
+    for succeeds in [true, false] {
+        let mut world = World::new();
+        world.configure(&[(1, &[(14, Value::Unsigned(30))])]);
+        world.stores_later = true;
+        world.endpoint.keep_registered(&[1]);
+        let mut world = world
+            .server(1, Accept, |server| server.registration_delay = Some(30))
+            .start();
+        assert_eq!(world.log(), ["0 register 1"]);
+        (world.endpoint)
+            .bootstrap(&mut world.objects, world.now)
+            .unwrap();
+        world.settle();
+        match succeeds {
+            true => world.stored().unwrap(),
+            false => (world.endpoint).not_stored(&mut world.objects, world.now),
+        }
+        (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+        world.settle();
+        world.run(1);
+        let at = if succeeds { 30 } else { 0 };
+        assert_eq!(
+            world.log(),
+            ["0 bootstrap".into(), format!("{at} register 1")]
+        );
+    }
+}
+
+#[test]
 fn a_registration_that_stays_through_a_bootstrap_has_its_new_settings() {
     let mut world = World::new().server(1, Accept, any).start();
     let written = [
