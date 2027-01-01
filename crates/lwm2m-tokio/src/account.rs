@@ -263,6 +263,18 @@ impl AccountConnector {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl AccountConnector {
+    /// The name in the URI then stands for these addresses. It is for plain UDP.
+    pub(crate) fn resolved_to(self, addresses: &[std::net::SocketAddr]) -> Self {
+        Self(match self.0 {
+            Kind::Udp(connector) => Kind::Udp(connector.resolved_to(addresses)),
+            #[cfg(feature = "dtls")]
+            Kind::Dtls(connector) => Kind::Dtls(connector),
+        })
+    }
+}
+
 #[cfg(feature = "dtls")]
 impl AccountConnector {
     /// What there is for a server with DTLS.
@@ -327,10 +339,13 @@ impl Connector for AccountConnector {
         }
     }
 
-    #[cfg(feature = "dtls")]
     fn go_on_from(&mut self, earlier: &Self) {
-        if let (Kind::Dtls(connector), Kind::Dtls(earlier)) = (&mut self.0, &earlier.0) {
-            connector.go_on_from(earlier);
+        match (&mut self.0, &earlier.0) {
+            (Kind::Udp(connector), Kind::Udp(earlier)) => connector.go_on_from(earlier),
+            #[cfg(feature = "dtls")]
+            (Kind::Dtls(connector), Kind::Dtls(earlier)) => connector.go_on_from(earlier),
+            #[cfg(feature = "dtls")]
+            _ => {}
         }
     }
 

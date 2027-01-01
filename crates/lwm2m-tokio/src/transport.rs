@@ -121,7 +121,7 @@ pub trait Connector: Send + Sync + 'static {
     }
 
     /// Takes over what an `earlier` connector of the same account has left for the next connection, such
-    /// as a DTLS session to go on with. An [`Endpoint`](crate::Endpoint) calls it, as it has a connector
+    /// as a DTLS session to go on with, or which address of the server did not answer. An [`Endpoint`](crate::Endpoint) calls it, as it has a connector
     /// made for each connection. What belongs to another server or to other credentials must not be taken.
     /// By default nothing is.
     ///

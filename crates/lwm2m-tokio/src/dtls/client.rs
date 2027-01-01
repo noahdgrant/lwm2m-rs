@@ -191,9 +191,10 @@ impl DtlsConnector {
         }
     }
 
-    /// Goes on with what this other connector has, if that is for the same server with the same
-    /// credentials.
+    /// Goes on with what this other connector has, if that is for the same server, and with its
+    /// sessions if it has the same credentials.
     pub(crate) fn go_on_from(&mut self, earlier: &Self) {
+        self.udp.go_on_from(&earlier.udp);
         if self.is_same(earlier) {
             self.last = Arc::clone(&earlier.last);
         }
@@ -461,7 +462,7 @@ impl Connector for DtlsConnector {
 impl DtlsConnector {
     async fn handshake(
         &self,
-        udp: UdpConnection,
+        mut udp: UdpConnection,
         version: ProtocolVersion,
         offered: Option<CachedCertificate>,
     ) -> io::Result<DtlsConnection> {
@@ -469,6 +470,7 @@ impl DtlsConnector {
         let last = self.last().session.clone().filter(|_| self.resumes);
         let started = Session::client(&self.setup(version, offered), last.as_ref(), now);
         let (session, output) = started.map_err(io_error)?;
+        let heard = udp.unproved();
         let mut connection = DtlsConnection {
             udp,
             session,
@@ -488,6 +490,7 @@ impl DtlsConnector {
             let step = connection.step().await;
             step.map_err(|error| connection.with_alerts(error))?;
         }
+        connection.udp.proved(heard);
         connection.flush().await;
         Ok(connection)
     }
