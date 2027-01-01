@@ -86,11 +86,11 @@ mod dispatch;
 pub mod endpoint;
 #[cfg(feature = "firmware-update")]
 pub mod firmware;
-mod host;
 mod later;
 mod object;
 pub mod objects;
 mod observation;
+mod uri;
 
 pub use alert::needs_credentials;
 pub use client::{
@@ -102,6 +102,7 @@ pub use object::Piece;
 pub use object::{
     CanWrite, Contents, Definition, Error, Object, Objects, Operations, Range, Resource, Values,
 };
+pub use uri::ServerUri;
 
 /// Compiles and runs the example in the README.
 #[cfg(doctest)]

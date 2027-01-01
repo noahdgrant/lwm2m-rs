@@ -256,7 +256,9 @@ impl<O: Objects> Client<O> {
     ) -> Result<(Self, ClientDriver<C, O>), RegistrationError> {
         let version = parameters.version;
         let mut machine = Machine::new(parameters, &mut objects, config, OsRandom)?;
-        if let Some(host) = connector.server_host() {
+        if let Some(uri) = connector.server_uri() {
+            machine.set_server_uri(uri);
+        } else if let Some(host) = connector.server_host() {
             machine.set_server_host(host);
         }
         let clock = Clock::new();

@@ -225,14 +225,14 @@ use lwm2m_core::{
 };
 
 use crate::{
-    Answer, Client, Error, Failure, Objects, RegistrationError, Retry, SendValuesError, Sleep,
-    Ticket,
+    Answer, Client, Error, Failure, Objects, RegistrationError, Retry, SendValuesError, ServerUri,
+    Sleep, Ticket,
     bootstrap::{
         self, Bootstrap, Changes, NoAccount, ServerAccount, Starts, StoredError,
         view::{ACCOUNT_TIMEOUT, SECURITY, SERVER, View},
     },
     client::{is_register, missing_object, no_object},
-    host, needs_credentials, object,
+    needs_credentials, object,
     objects::Device,
 };
 
@@ -1972,7 +1972,7 @@ impl<R: Random + Clone> Endpoint<R> {
         );
         // `new` has checked the parameters.
         let Ok(mut client) = client else { return };
-        client.set_server_host(host::host_of(&account.uri));
+        client.set_server_uri(&account.uri);
         let peer = self.new_peer(Some(account.short_server_id));
         self.servers.push(Server {
             peer,
@@ -2843,26 +2843,15 @@ impl Closed {
 /// The server that a URI is of, also when it is written in another way: whether it is over DTLS, and
 /// the host and the port. The Registers of all accounts with the same one go to one server.
 fn server_at(uri: &str) -> (bool, String) {
-    let (scheme, rest) = uri.split_once("://").unwrap_or(("coap", uri));
-    let is_secure = scheme
+    let is_secure = uri
         .get(..5)
         .is_some_and(|it| it.eq_ignore_ascii_case("coaps"));
-    let default_port = if is_secure { "5684" } else { "5683" };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let mut place = authority.to_ascii_lowercase();
-    // The colons of an IPv6 address are in brackets.
-    let port = place
-        .rsplit_once(':')
-        .filter(|(_, port)| !port.contains(']'));
-    match port.map(|(_, port)| port.is_empty()) {
-        None => {
-            place.push(':');
-            place.push_str(default_port);
-        }
-        Some(true) => place.push_str(default_port),
-        Some(false) => {}
-    }
-    (is_secure, place)
+    let Some(parts) = ServerUri::parse(uri) else {
+        return (is_secure, uri.into());
+    };
+    let port = parts.port.unwrap_or(if is_secure { 5684 } else { 5683 });
+    let host = parts.host.to_lowercase();
+    (is_secure, alloc::format!("{host} {port}"))
 }
 
 /// Where the server is, for all that has to be the same for two connections to have one limit of

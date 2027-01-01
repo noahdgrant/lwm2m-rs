@@ -819,7 +819,9 @@ mod tests {
             let account = SecurityAccount::server(1, uri, Credentials::None);
             crate::AccountConnector::new(&account).unwrap()
         };
-        assert_eq!(account("coap://a.example").server_host(), Some("a.example"));
+        let account = account("coap://a.example/b");
+        assert_eq!(account.server_host(), Some("a.example"));
+        assert_eq!(account.server_uri(), Some("coap://a.example/b"));
     }
 
     #[test]

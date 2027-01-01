@@ -120,6 +120,14 @@ pub trait Connector: Send + Sync + 'static {
         None
     }
 
+    /// The whole URI of the server, for a connector that knows it, as an
+    /// [`AccountConnector`](crate::AccountConnector) does. The requests carry its path and its query too
+    /// then ([`lwm2m_client::Client::set_server_uri`]), and nothing asks for
+    /// [`server_host`](Self::server_host).
+    fn server_uri(&self) -> Option<&str> {
+        None
+    }
+
     /// Takes over what an `earlier` connector of the same account has left for the next connection, such
     /// as a DTLS session to go on with, or which address of the server did not answer. An [`Endpoint`](crate::Endpoint) calls it, as it has a connector
     /// made for each connection. What belongs to another server or to other credentials must not be taken.

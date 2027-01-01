@@ -1,6 +1,9 @@
 use std::{fmt, io, time::Duration};
 
-use lwm2m_client::objects::{Credentials, SecurityAccount};
+use lwm2m_client::{
+    ServerUri,
+    objects::{Credentials, SecurityAccount},
+};
 use lwm2m_core::registration::ProtocolVersion;
 
 #[cfg(feature = "dtls")]
@@ -60,7 +63,11 @@ const CIPHER_SUITES: u16 = 16;
 /// **An account with a pre-shared key whose SNI is neither a DNS name nor an IP address worked in version
 /// 0.1.0**, which did not look at it. It is an error now, also when it is stored on a device from before.
 #[derive(Debug)]
-pub struct AccountConnector(Kind);
+pub struct AccountConnector(
+    Kind,
+    /// The URI.
+    String,
+);
 
 #[derive(Debug)]
 enum Kind {
@@ -118,20 +125,16 @@ impl AccountConnector {
                 },
             }
         };
-        let (scheme, rest) = account.uri.split_once("://").ok_or_else(unsupported)?;
-        // An empty path is the same as none.
-        let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.contains(['/', '?', '#', '@', '%']) {
-            return Err(unsupported());
-        }
+        let uri = ServerUri::parse(&account.uri).ok_or_else(unsupported)?;
+        let scheme = uri.scheme;
         let kind = match &account.credentials {
             Credentials::None if scheme.eq_ignore_ascii_case("coap") => {
-                let server = with_port(authority, COAP_PORT);
+                let server = host_and_port(&uri, COAP_PORT);
                 Kind::Udp(UdpConnector::new(&server).map_err(|_| unsupported())?)
             }
             #[cfg(feature = "dtls")]
             Credentials::PreSharedKey { identity, key } if scheme.eq_ignore_ascii_case("coaps") => {
-                let server = with_port(authority, COAPS_PORT);
+                let server = host_and_port(&uri, COAPS_PORT);
                 let key = PreSharedKey::new(key.clone()).map_err(wrong(SECRET_KEY))?;
                 let connector = DtlsConnector::new(&server, identity.clone(), key);
                 let connector = connector.map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?;
@@ -143,7 +146,7 @@ impl AccountConnector {
                 private_key,
                 server_public_key,
             } if scheme.eq_ignore_ascii_case("coaps") => {
-                let server = with_port(authority, COAPS_PORT);
+                let server = host_and_port(&uri, COAPS_PORT);
                 let public_key =
                     RawPublicKey::new(&public_key[..]).map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?;
                 let own =
@@ -168,7 +171,7 @@ impl AccountConnector {
                 private_key,
                 server_certificate,
             } if scheme.eq_ignore_ascii_case("coaps") => {
-                let server = with_port(authority, COAPS_PORT);
+                let server = host_and_port(&uri, COAPS_PORT);
                 let certificate =
                     Certificate::new(&certificate[..]).map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?;
                 let own = CertificateKeyPair::new(certificate, &private_key[..])
@@ -188,17 +191,20 @@ impl AccountConnector {
             }
             _ => return Err(unsupported()),
         };
-        Ok(Self(kind))
+        Ok(Self(kind, account.uri.clone()))
     }
 
     /// How often a connection checks whether the device has another address: see
     /// [`UdpConnector::check_address`].
     pub fn check_address(self, every: Option<Duration>) -> Self {
-        Self(match self.0 {
-            Kind::Udp(connector) => Kind::Udp(connector.check_address(every)),
-            #[cfg(feature = "dtls")]
-            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.check_address(every))),
-        })
+        Self(
+            match self.0 {
+                Kind::Udp(connector) => Kind::Udp(connector.check_address(every)),
+                #[cfg(feature = "dtls")]
+                Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.check_address(every))),
+            },
+            self.1,
+        )
     }
 
     /// Has a DTLS handshake go on after an alert that ends it and that anyone could have forged,
@@ -206,60 +212,82 @@ impl AccountConnector {
     /// Without DTLS it changes nothing.
     #[cfg(feature = "dtls")]
     pub fn outlast_alerts(self) -> Self {
-        Self(match self.0 {
-            Kind::Udp(connector) => Kind::Udp(connector),
-            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.outlast_alerts())),
-        })
+        Self(
+            match self.0 {
+                Kind::Udp(connector) => Kind::Udp(connector),
+                Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.outlast_alerts())),
+            },
+            self.1,
+        )
     }
 
     /// Asks the server for small records: see [`DtlsConnector::with_max_fragment_length`], also for what
     /// else has to be set then. Without DTLS it changes nothing.
     #[cfg(feature = "dtls")]
     pub fn with_max_fragment_length(self, size: MaxFragmentLength) -> Self {
-        Self(match self.0 {
-            Kind::Udp(connector) => Kind::Udp(connector),
-            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_max_fragment_length(size))),
-        })
+        Self(
+            match self.0 {
+                Kind::Udp(connector) => Kind::Udp(connector),
+                Kind::Dtls(connector) => {
+                    Kind::Dtls(Box::new(connector.with_max_fragment_length(size)))
+                }
+            },
+            self.1,
+        )
     }
 
     /// How a DTLS handshake goes over the network: see [`DtlsConnector::with_handshake`]. Without DTLS it
     /// changes nothing.
     #[cfg(feature = "dtls")]
     pub fn with_handshake(self, handshake: HandshakeParams) -> Self {
-        Self(match self.0 {
-            Kind::Udp(connector) => Kind::Udp(connector),
-            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_handshake(handshake))),
-        })
+        Self(
+            match self.0 {
+                Kind::Udp(connector) => Kind::Udp(connector),
+                Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_handshake(handshake))),
+            },
+            self.1,
+        )
     }
 
     /// Lets a server get the certificate of the device from this URL: see
     /// [`DtlsConnector::with_certificate_url`]. Without a certificate it changes nothing.
     #[cfg(feature = "dtls")]
     pub fn with_certificate_url(self, url: CertificateUrl) -> Self {
-        Self(match self.0 {
-            Kind::Udp(connector) => Kind::Udp(connector),
-            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_certificate_url(url))),
-        })
+        Self(
+            match self.0 {
+                Kind::Udp(connector) => Kind::Udp(connector),
+                Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_certificate_url(url))),
+            },
+            self.1,
+        )
     }
 
     /// Has each connection over DTLS start with a full handshake: see
     /// [`DtlsConnector::without_resumption`]. Without DTLS it changes nothing.
     #[cfg(feature = "dtls")]
     pub fn without_resumption(self) -> Self {
-        Self(match self.0 {
-            Kind::Udp(connector) => Kind::Udp(connector),
-            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.without_resumption())),
-        })
+        Self(
+            match self.0 {
+                Kind::Udp(connector) => Kind::Udp(connector),
+                Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.without_resumption())),
+            },
+            self.1,
+        )
     }
 
     /// Has the device never tell its server which certificates of it the device has: see
     /// [`DtlsConnector::without_cached_certificates`]. Without a certificate it changes nothing.
     #[cfg(feature = "dtls")]
     pub fn without_cached_certificates(self) -> Self {
-        Self(match self.0 {
-            Kind::Udp(connector) => Kind::Udp(connector),
-            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.without_cached_certificates())),
-        })
+        Self(
+            match self.0 {
+                Kind::Udp(connector) => Kind::Udp(connector),
+                Kind::Dtls(connector) => {
+                    Kind::Dtls(Box::new(connector.without_cached_certificates()))
+                }
+            },
+            self.1,
+        )
     }
 }
 
@@ -267,11 +295,12 @@ impl AccountConnector {
 impl AccountConnector {
     /// The name in the URI then stands for these addresses. It is for plain UDP.
     pub(crate) fn resolved_to(self, addresses: &[std::net::SocketAddr]) -> Self {
-        Self(match self.0 {
+        let kind = match self.0 {
             Kind::Udp(connector) => Kind::Udp(connector.resolved_to(addresses)),
             #[cfg(feature = "dtls")]
             Kind::Dtls(connector) => Kind::Dtls(connector),
-        })
+        };
+        Self(kind, self.1)
     }
 }
 
@@ -309,14 +338,12 @@ fn with_options(
     Ok(Box::new(connector))
 }
 
-/// The host and the port of a URI's authority, with this port when it has none.
-fn with_port(authority: &str, port: u16) -> String {
-    let host_end = authority.rfind(']').map_or(0, |end| end + 1);
-    let after = authority.get(host_end..).unwrap_or_default();
-    match after.split_once(':') {
-        None => format!("{authority}:{port}"),
-        Some((_, "")) => format!("{authority}{port}"),
-        Some(_) => authority.to_owned(),
+/// The host and the port of a URI, with this port when it has none.
+fn host_and_port(uri: &ServerUri<'_>, port: u16) -> String {
+    let port = uri.port.unwrap_or(port);
+    match &uri.host {
+        host if host.contains(':') => format!("[{host}]:{port}"),
+        host => format!("{host}:{port}"),
     }
 }
 
@@ -337,6 +364,10 @@ impl Connector for AccountConnector {
             #[cfg(feature = "dtls")]
             Kind::Dtls(connector) => connector.server_host(),
         }
+    }
+
+    fn server_uri(&self) -> Option<&str> {
+        Some(&self.1)
     }
 
     fn go_on_from(&mut self, earlier: &Self) {
@@ -501,7 +532,9 @@ mod tests {
             ("[::1]", "[::1]:5683"),
             ("[::1]:1234", "[::1]:1234"),
         ] {
-            assert_eq!(with_port(authority, COAP_PORT), expected);
+            let uri = format!("coap://{authority}");
+            let uri = ServerUri::parse(&uri).unwrap();
+            assert_eq!(host_and_port(&uri, COAP_PORT), expected);
         }
     }
 
@@ -524,7 +557,12 @@ mod tests {
 
     #[test]
     fn an_account_is_supported_when_its_uri_and_credentials_go_together() {
-        for uri in ["coap://localhost", "COAP://127.0.0.1:1234/", "coap://[::1]"] {
+        for uri in [
+            "coap://localhost",
+            "COAP://127.0.0.1:1234/",
+            "coap://[::1]",
+            "coap://local%68ost/a?b",
+        ] {
             assert!(is_supported(uri, Credentials::None), "{uri}");
         }
         for uri in [
@@ -532,8 +570,7 @@ mod tests {
             "localhost",
             "coap://",
             "coap://localhost:0",
-            "coap://localhost/rd",
-            "coap://localhost?a",
+            "coap://localhost/%",
             "coap://localhost#a",
             "coap://me@localhost",
             "coap://::1",
@@ -567,7 +604,7 @@ mod tests {
             assert!(format!("{connector:?}").contains("port: 5684"));
         }
         for (uri, credentials) in [
-            ("coaps://localhost/rd", pre_shared_key(b"dev", 16)),
+            ("coaps://localhost/%", pre_shared_key(b"dev", 16)),
             ("coaps+tcp://localhost", pre_shared_key(b"dev", 16)),
             ("coaps://localhost", pre_shared_key(b"", 16)),
             ("coaps://localhost", pre_shared_key(b"dev", 0)),
@@ -588,7 +625,7 @@ mod tests {
         assert!(is_supported("coaps://localhost", right.clone()));
         assert!(is_supported("coaps://[::1]:1234/", right.clone()));
         assert!(!is_supported("coap://localhost", right.clone()));
-        assert!(!is_supported("coaps://localhost/rd", right));
+        assert!(!is_supported("coaps://localhost/%", right));
     }
 
     #[cfg(feature = "dtls")]

@@ -269,6 +269,40 @@ fn each_request_names_the_host_that_the_client_is_told() {
     }
 }
 
+/// LwM2M Transport 1.1.1, section 6.4.3, and RFC 7252, section 6.4.
+#[test]
+fn a_request_has_the_path_and_the_query_of_the_uri_of_its_server() {
+    let values = |packet: &Packet, option| {
+        let values = packet.get_option(option).into_iter().flatten();
+        let values = values.map(|value| String::from_utf8(value.clone()).unwrap());
+        values.collect::<Vec<_>>()
+    };
+    let mut peer = Peer::new();
+    let uri = "coap://Example.com/a%2Fb/?c=d&lwm2m=x";
+    peer.client.set_server_uri(uri);
+    peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+    let send = peer.only();
+    assert_eq!(values(&send, CoapOption::UriHost), ["example.com"]);
+    assert_eq!(values(&send, CoapOption::UriPath), ["a/b", "dp"]);
+    assert_eq!(values(&send, CoapOption::UriQuery), ["c=d", "lwm2m=x"]);
+    peer.answer(&send, ResponseType::Changed);
+
+    // The server has given the whole path of the registration.
+    peer.client.update(peer.now);
+    let update = peer.only();
+    assert_eq!(values(&update, CoapOption::UriHost), ["example.com"]);
+    assert_eq!(values(&update, CoapOption::UriPath)[0], "rd");
+    assert!(!values(&update, CoapOption::UriQuery).contains(&"c=d".into()));
+
+    // It is gone, so the client registers again.
+    peer.answer(&update, ResponseType::NotFound);
+    let register = peer.only();
+    assert_eq!(values(&register, CoapOption::UriPath), ["a/b", "rd"]);
+    let query = values(&register, CoapOption::UriQuery);
+    assert_eq!(query[..2], ["c=d", "lwm2m=x"]);
+    assert!(query.contains(&"ep=dev".into()), "{query:?}");
+}
+
 #[test]
 fn a_whole_number_is_sent_in_the_type_of_the_resource() {
     let mut peer = Peer::new();

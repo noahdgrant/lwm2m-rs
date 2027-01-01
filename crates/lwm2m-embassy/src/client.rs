@@ -386,6 +386,12 @@ impl<O: Objects, R: Random> Client<O, R> {
         self.state().client.set_server_host(host);
     }
 
+    /// Says the whole URI of the server, for one with a path or a query: see
+    /// [`lwm2m_client::Client::set_server_uri`].
+    pub fn set_server_uri(&self, uri: &str) {
+        self.state().client.set_server_uri(uri);
+    }
+
     /// Runs the client with the server at this address, over CoAP without security, or with a key
     /// over [DTLS](crate#dtls): see [`Remote`].
     ///

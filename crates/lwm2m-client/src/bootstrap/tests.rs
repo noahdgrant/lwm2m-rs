@@ -434,6 +434,19 @@ fn bootstrapped(short_server_id: u16) -> ServerInstance {
     account
 }
 
+/// LwM2M Transport 1.1.1, section 6.4.2, and RFC 7252, section 6.4.
+#[test]
+fn a_bootstrap_request_has_the_path_and_the_query_of_the_uri_of_its_server() {
+    let uri = "coap://bootstrap.example.com/a?c=d";
+    let account = SecurityAccount::bootstrap(uri, Credentials::None);
+    let mut setup = Setup::with(Config::default(), account);
+    setup.start().unwrap();
+    let request = setup.sent();
+    let path = request.get_option(CoapOption::UriPath).unwrap();
+    assert!(path.iter().eq([&b"a"[..], b"bs"]), "{path:?}");
+    assert_eq!(queries(&request), ["c=d", "ep=dev", "pct=112"]);
+}
+
 #[test]
 fn a_device_from_the_factory_gets_a_server_to_register_with() {
     let mut setup = Setup::new();

@@ -85,8 +85,9 @@ use crate::{
         view::{HOLD_OFF, OSCORE, SECURITY, View},
     },
     client::{new_transfers, retry_when_too_fast, status},
-    dispatch, host,
+    dispatch,
     object::{self, Objects},
+    uri::Destination,
 };
 
 const TOKEN_LENGTH: usize = 8;
@@ -665,7 +666,7 @@ pub struct Bootstrap<R> {
     /// The instance of the Security object that is about the bootstrap server.
     account: u16,
     /// The Uri-Host option for that server.
-    host: Option<String>,
+    destination: Destination,
     events: VecDeque<Event>,
     store_first: bool,
     /// Whether the bootstrap server may start.
@@ -706,7 +707,7 @@ impl<R: Random> Bootstrap<R> {
             state: State::Idle,
             attempts: Attempts::first(),
             account: 0,
-            host: None,
+            destination: Destination::default(),
             events: VecDeque::new(),
             store_first: false,
             listens: false,
@@ -874,7 +875,7 @@ impl<R: Random> Bootstrap<R> {
             changes: &Changes::default(),
         };
         let uri = view.uri(account);
-        self.host = uri.and_then(|uri| host::option_for(host::host_of(&uri)));
+        self.destination = uri.map_or_else(Destination::default, |uri| Destination::of(&uri));
     }
 
     fn tell(&self, objects: &mut dyn Objects) {
@@ -1153,9 +1154,10 @@ impl<R: Random> Bootstrap<R> {
         request.header.set_type(MessageType::Confirmable);
         request.header.code = MessageClass::Request(RequestType::Post);
         request.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
-        host::set(&mut request, self.host.as_deref());
+        self.destination.set_host(&mut request);
         // The parameters were checked.
         let _ = self.parameters.write(&mut request, self.config.version);
+        self.destination.set_base(&mut request);
         let mut token = [0; TOKEN_LENGTH];
         self.random.fill(&mut token);
         request.set_token(token.to_vec());

@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 28 | 2 | 0 | 26 | 4 | 8 |
-| Client, Core 1.1.1 | 35 | 2 | 0 | 32 | 3 | 8 |
-| Client, Transport 1.1.1 | 3 | 2 | 0 | 10 | 2 | 4 |
+| Client, LwM2M 1.0.2 | 29 | 1 | 0 | 26 | 4 | 8 |
+| Client, Core 1.1.1 | 36 | 1 | 0 | 32 | 3 | 8 |
+| Client, Transport 1.1.1 | 4 | 1 | 0 | 10 | 2 | 4 |
 | Server, LwM2M 1.0.2 | 38 | 2 | 0 | 5 | 0 | 1 |
 | Server, Core 1.1.1 | 45 | 1 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 4 | 1 | 0 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 154 | 10 | 0 | 84 | 9 | 23 |
+| All | 157 | 7 | 0 | 84 | 9 | 23 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -32,7 +32,7 @@ One page more, [OMA test cases](conformance/oma-tests.md), has no rules of a tex
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 69 | 16 | 0 | 11 | 0 |
+| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 70 | 15 | 0 | 11 | 0 |
 | [Core 1.1.1](conformance/core.md) | 292 | 244 | 30 | 1 | 17 | 0 |
 | [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 30 | 5 | 0 | 0 | 0 |
 | [OMA test cases](conformance/oma-tests.md) | 144 | 96 | 13 | 0 | 35 | 0 |
@@ -44,7 +44,7 @@ One page more, [OMA test cases](conformance/oma-tests.md), has no rules of a tex
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 22 | 5 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 79 | 15 | 2 | 16 | 0 |
-| All | 1004 | 748 | 119 | 12 | 125 | 7 |
+| All | 1004 | 749 | 118 | 12 | 125 | 7 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". On the page of RFC 7925 each has one. What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -192,7 +192,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Security | OBJ-001-C-M | OBJ-001-C-M | Partly | `credentials_are_what_their_resources_say`, `a_device_from_the_factory_gets_a_server_to_register_with`, `the_account_of_the_bootstrap_server_goes_when_its_time_is_over`, `the_time_goes_on_over_a_restart_when_the_application_says_how_much_is_left`, `an_account_says_how_its_server_is_checked`. Those of 1.1.1 for certificates, the name of the server and cipher suites (13 to 16) are there with the feature `certificates` of `lwm2m-client`, which `lwm2m-tokio` and `lwm2m-embassy` turn on for DTLS. Those for SMS (6 to 9), which are optional, are not there, as we do not have SMS. The link to an OSCORE object (17) can only say that there is none. A server is not reached with a URI (0) that has a path, a query or percent-encoding. |
+| Security | OBJ-001-C-M | OBJ-001-C-M | Yes | `credentials_are_what_their_resources_say`, `a_device_from_the_factory_gets_a_server_to_register_with`, `the_account_of_the_bootstrap_server_goes_when_its_time_is_over`, `the_time_goes_on_over_a_restart_when_the_application_says_how_much_is_left`, `an_account_says_how_its_server_is_checked`. Those of 1.1.1 for certificates, the name of the server and cipher suites (13 to 16) are there with the feature `certificates` of `lwm2m-client`, which `lwm2m-tokio` and `lwm2m-embassy` turn on for DTLS. Those for SMS (6 to 9), which are optional, are not there, as we do not have SMS. The link to an OSCORE object (17) can only say that there is none. |
 | Server, in 1.0.2 | OBJ-002-C-M | – | Yes | `the_server_object_is_replaced_whole_or_not_at_all`, `the_server_changes_the_lifetime`, `a_server_that_disables_itself_is_left_alone_for_that_long`, `the_server_triggers_an_update`, `each_trigger_has_its_update`, `a_server_that_disables_itself_over_and_over_is_registered_with_after_each_timeout`, `a_server_can_write_any_lifetime`, `a_server_can_have_the_device_bootstrap_as_often_as_it_wants`, `the_server_object_has_the_last_alert_and_other_servers_are_told`, `a_binding_that_the_device_cannot_work_with_is_refused`. A server can write a Binding (`/1/x/7`) that the device supports, so `U` or `UQ` over UDP, and gets 4.00 for another. A bootstrap server gets 4.06 for one without `U` when it finishes (`a_bootstrap_takes_a_binding_without_udp_from_1_1_on`). Each trigger, Disable and Lifetime counts, unless the application turns on a [protection](#protections-off-by-default). |
 | Server, in 1.1.1 | – | OBJ-002-C-M | Yes | The same tests. A Binding (`/1/x/7`) can be any that 1.1.1 has, from a server and in a bootstrap, also without `U`: the client goes on over UDP (`a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`, `a_bootstrap_takes_a_binding_without_udp_from_1_1_on`, `a_device_registers_over_udp_with_a_server_whose_binding_does_not_have_it`). One with the `Q` of 1.0.2 gets 4.00 from a server's Write. The TLS-DTLS Alert Code (11) has the most recent alert, also one that ends nothing (E.2): `lwm2m-tokio::the_server_object_has_a_warning_of_a_session_that_goes_on`, `lwm2m-embassy::the_server_object_has_a_warning_of_a_session_that_goes_on`, on Tokio and on Embassy. An `Endpoint` has that for each server (`lwm2m-tokio::an_endpoint_notes_a_warning_of_a_session_that_goes_on`, `lwm2m-embassy::an_endpoint_notes_a_warning_of_a_session_that_goes_on`). An alert that is not encrypted may be from anyone, and what comes of it is [our choice](#where-we-differ-on-purpose). Of the warnings of a session a server that observes the resource is told no more often than its Minimum Period says, and of the last (`a_server_that_observes_the_alerts_is_told_as_often_as_it_asked_and_of_the_last`). These are optional, and not there: APN Link (10), as the device picks its network itself, Last Bootstrapped (12), Trigger (21), as there is no SMS, and Preferred Transport (22), as there is only UDP. |
 | Access Control | OBJ-003-C-O | OBJ-003-C-O | Yes | `an_owner_manages_the_rights_to_what_it_owns`, `a_bootstrap_server_writes_and_reads_access_rights`, `rights_that_cannot_be_are_refused`. `the_last_rights_go_too_with_what_they_are_about`. With the feature `access-control`. With and without it, a device of 1.0 with several servers has to have instances (1.0.2, 5.2.6, 7.3.1.2.1 and 7.3.1.3): `a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent`, `with_several_servers_and_no_rights_a_server_of_1_0_may_only_discover`, `leshan_has_to_give_our_client_of_1_0_rights_with_several_servers`. |

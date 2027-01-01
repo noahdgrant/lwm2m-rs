@@ -367,10 +367,10 @@ mod endpoint {
         };
         #[cfg(feature = "dtls")]
         if let Some((host, port, key)) = coaps_server(account) {
-            return Some(Remote::secure((parse(host)?, port), key));
+            return Some(Remote::secure((parse(&host)?, port), key));
         }
         let (host, port) = coap_server(account)?;
-        Some((parse(host)?, port).into())
+        Some((parse(&host)?, port).into())
     }
 
     /// What the board has from the factory.

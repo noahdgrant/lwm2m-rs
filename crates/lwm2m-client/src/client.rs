@@ -1,7 +1,7 @@
 #[cfg(feature = "firmware-update")]
 mod uploads;
 
-use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
@@ -25,10 +25,10 @@ use crate::{
     attempts::{Attempts, with_busy},
     bootstrap::{self, Changes, view},
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
-    host,
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{self, Contents, Error, Objects},
     observation::{Answers, Context, Defaults, Limits, Observations, Sent},
+    uri::Destination,
 };
 
 /// The Server object, and those of its resources that the client acts on.
@@ -974,7 +974,7 @@ pub struct Client<R> {
     transfers: Transfers,
     params: blockwise::Params,
     /// The Uri-Host option of each request.
-    host: Option<String>,
+    destination: Destination,
     random: R,
     retry: Retry,
     server_instance: u16,
@@ -1067,7 +1067,17 @@ impl<R: Random> Client<R> {
     /// It is as it stands in the URI, also with percent-encoding. What cannot be the host of a URI
     /// counts as an address.
     pub fn set_server_host(&mut self, host: &str) {
-        self.host = host::option_for(host);
+        self.destination = Destination::of_host(host);
+    }
+
+    /// Says the whole URI of the server, such as `coap://leshan.example.com/lwm2m`. The host is as for
+    /// [`set_server_host`](Self::set_server_host). The path, if it has one, is before those of a
+    /// Register and a Send, and so `/lwm2m/rd` here (LwM2M Transport 1.1, section 6.4.3), and these
+    /// have its query too. The registration is where the server says.
+    ///
+    /// What [`ServerUri`](crate::ServerUri) cannot read is as an address without a path.
+    pub fn set_server_uri(&mut self, uri: &str) {
+        self.destination = Destination::of(uri);
     }
 
     /// The same, whatever objects there are.
@@ -1110,7 +1120,7 @@ impl<R: Random> Client<R> {
         let mut client = Self {
             transfers: new_transfers(config.transfers, &mut random),
             params: config.transfers,
-            host: None,
+            destination: Destination::default(),
             random,
             retry: config.retry,
             server_instance: config.server_instance,
@@ -1147,9 +1157,13 @@ impl<R: Random> Client<R> {
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
-        client.wanted.check(&client.params, None)?;
+        client
+            .wanted
+            .check(&client.params, &Destination::default())?;
         client.look_at(objects);
-        client.wanted.check(&client.params, None)?;
+        client
+            .wanted
+            .check(&client.params, &Destination::default())?;
         Ok(client)
     }
 
@@ -1281,7 +1295,7 @@ impl<R: Random> Client<R> {
         let mut wanted = self.wanted.clone();
         self.given.set(&mut wanted.parameters);
         wanted.parameters.apply(change);
-        wanted.check(&self.params, self.host.as_deref())?;
+        wanted.check(&self.params, &self.destination)?;
         let given = Modes::of(&wanted.parameters);
         // A change of something else is fine while a server has it otherwise.
         if change.bindings.is_some() || change.queue_mode.is_some() {
@@ -1557,6 +1571,7 @@ impl<R: Random> Client<R> {
         let content = self.dispatcher.content(Path::Root, format, &nodes?);
         let content = content.map_err(SendValuesError::Encode)?;
         let mut request = request(RequestType::Post, &[SEND_PATH.to_vec()]);
+        self.destination.set_base(&mut request);
         for value in content
             .get_option(CoapOption::ContentFormat)
             .into_iter()
@@ -1572,7 +1587,7 @@ impl<R: Random> Client<R> {
         if !self.is_registered() {
             return Err(SendValuesError::NotRegistered);
         }
-        host::set(&mut request, self.host.as_deref());
+        self.destination.set_host(&mut request);
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);
@@ -2860,7 +2875,7 @@ impl<R: Random> Client<R> {
         // Nothing is answered until the client is registered.
         self.end_registration();
         self.state = State::Registering { leaving };
-        let sent = match self.wanted.register_request() {
+        let sent = match self.wanted.register_request(&self.destination) {
             Ok(request) => self.send(request, now),
             // `wanted` was checked.
             Err(_) => Err(SendError::Kind),
@@ -2899,7 +2914,7 @@ impl<R: Random> Client<R> {
 
     /// Sends the request that is pending from then on.
     fn send(&mut self, mut request: Packet, now: Duration) -> Result<(), SendError> {
-        host::set(&mut request, self.host.as_deref());
+        self.destination.set_host(&mut request);
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);
@@ -2957,21 +2972,22 @@ impl<R: Random> Client<R> {
 }
 
 impl Registration {
-    fn register_request(&self) -> Result<Packet, ParameterError> {
+    fn register_request(&self, destination: &Destination) -> Result<Packet, ParameterError> {
         let mut request = request(RequestType::Post, &[REGISTER_PATH.as_bytes().to_owned()]);
         self.parameters.write(&mut request)?;
+        destination.set_base(&mut request);
         set_objects(&mut request, &self.objects);
         Ok(request)
     }
 
-    /// Whether a Register can be sent, to this host. The objects go in blocks if they have to.
+    /// Whether a Register can be sent, to this server. The objects go in blocks if they have to.
     fn check(
         &self,
         params: &blockwise::Params,
-        host: Option<&str>,
+        destination: &Destination,
     ) -> Result<(), RegistrationError> {
-        let mut request = self.register_request()?;
-        host::set(&mut request, host);
+        let mut request = self.register_request(destination)?;
+        destination.set_host(&mut request);
         request.set_token([0; TOKEN_LENGTH].to_vec());
         match params.check(request) {
             Err(SendError::TooLarge) => Err(RegistrationError::TooLarge),
@@ -3070,11 +3086,18 @@ impl Location {
     }
 }
 
-/// Whether it is a Register, and not an Update, which has the path of the registration.
+/// Whether it is a Register, and not an Update, which has the path of the registration and no version.
 pub(crate) fn is_register(packet: &Packet) -> bool {
     let path = packet.get_option(CoapOption::UriPath);
+    let mut query = packet
+        .get_option(CoapOption::UriQuery)
+        .into_iter()
+        .flatten();
     packet.header.code == MessageClass::Request(RequestType::Post)
-        && path.is_some_and(|path| path.iter().eq([REGISTER_PATH.as_bytes()]))
+        && path
+            .and_then(|path| path.back())
+            .is_some_and(|last| last == REGISTER_PATH.as_bytes())
+        && query.any(|parameter| parameter.starts_with(b"lwm2m="))
 }
 
 /// A confirmable request, as all of this interface are (LwM2M Transport 1.1, section 6.4).

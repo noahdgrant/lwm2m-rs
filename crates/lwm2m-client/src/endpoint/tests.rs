@@ -3220,6 +3220,7 @@ fn two_uris_are_of_one_server_when_the_scheme_the_host_and_the_port_are_the_same
         ("coaps://a", "coaps://a:", true),
         ("coap://a", "coap://a:5683", true),
         ("coaps://[::1]", "coaps://[::1]:5684", true),
+        ("coaps://a", "coaps://%61/b?c", true),
         ("coaps://a", "coaps://a:5683", false),
         ("coaps://a", "coaps://b", false),
         ("coaps://a:5683", "coap://a", false),

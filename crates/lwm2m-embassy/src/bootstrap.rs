@@ -1,11 +1,11 @@
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
 use embassy_futures::select::{select, select3};
 use embassy_net::{IpAddress, IpEndpoint, Stack, udp::PacketMetadata};
 use embassy_time::{Instant, Timer};
 use lwm2m_client::{
-    Objects,
+    Objects, ServerUri,
     bootstrap::{self, Changes, Config, Event, Failure, Inconsistency, ServerAccount, StoredError},
     objects::{Credentials, SecurityAccount},
 };
@@ -624,13 +624,15 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
 /// The host and the port of a server that the device has an account of, for
 /// [`Client::run`](crate::Client::run) and [`Bootstrap::run`].
 ///
-/// The host is an address, or a name to ask a name server for. An IPv6 address has no brackets.
+/// The host is an address, or a name to ask a name server for. An IPv6 address has no brackets. The
+/// [`Endpoint`](crate::Endpoint) knows the path and the query of the URI. A [`Client`](crate::Client) has
+/// to be told ([`set_server_uri`](crate::Client::set_server_uri)).
 ///
 /// `None` when the server cannot be reached without security: the URI is malformed or not of
 /// `coap`, or there are credentials. Do not connect to it in this way then, as that would be without
 /// the security that the account asks for. With the [feature](crate#features) `dtls`, ask
 /// `coaps_server` too, or `dtls_server` with `raw-public-keys`.
-pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
+pub fn coap_server(account: &SecurityAccount) -> Option<(Cow<'_, str>, u16)> {
     match account.credentials {
         Credentials::None => host_and_port(&account.uri, "coap", COAP_PORT),
         _ => None,
@@ -653,7 +655,7 @@ pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
 /// TLS_PSK_WITH_AES_128_CCM_8, the only one here. For raw public keys there is `dtls_server`, with the
 /// [feature](crate#features) `raw-public-keys`.
 #[cfg(feature = "dtls")]
-pub fn coaps_server(account: &SecurityAccount) -> Option<(&str, u16, PreSharedKey)> {
+pub fn coaps_server(account: &SecurityAccount) -> Option<(Cow<'_, str>, u16, PreSharedKey)> {
     let Credentials::PreSharedKey { identity, key } = &account.credentials else {
         return None;
     };
@@ -678,7 +680,7 @@ pub fn coaps_server(account: &SecurityAccount) -> Option<(&str, u16, PreSharedKe
 /// has cipher suites (`/0/x/16`) without TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8. SNI (`/0/x/14`) is as in
 /// `coaps_server`.
 #[cfg(feature = "raw-public-keys")]
-pub fn dtls_server(account: &SecurityAccount) -> Option<(&str, u16, DtlsKeys)> {
+pub fn dtls_server(account: &SecurityAccount) -> Option<(Cow<'_, str>, u16, DtlsKeys)> {
     let Credentials::RawPublicKey {
         public_key,
         private_key,
@@ -712,35 +714,10 @@ fn host_and_port<'a>(
     uri: &'a str,
     expected_scheme: &str,
     default_port: u16,
-) -> Option<(&'a str, u16)> {
-    let (scheme, rest) = uri.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case(expected_scheme) {
-        return None;
-    }
-    // An empty path is the same as none.
-    let authority = rest.strip_suffix('/').unwrap_or(rest);
-    if authority.contains(['/', '?', '#', '@', '%']) {
-        return None;
-    }
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(rest) => {
-            let (host, port) = rest.split_once(']')?;
-            host.parse::<core::net::Ipv6Addr>().ok()?;
-            let port = match port {
-                "" => port,
-                _ => port.strip_prefix(':')?,
-            };
-            (host, port)
-        }
-        None => authority.split_once(':').unwrap_or((authority, "")),
-    };
-    let port = match port {
-        "" => default_port,
-        // The parser of numbers takes a sign.
-        _ if !port.bytes().all(|byte| byte.is_ascii_digit()) => return None,
-        _ => port.parse().ok().filter(|port| *port != 0)?,
-    };
-    (!host.is_empty()).then_some((host, port))
+) -> Option<(Cow<'a, str>, u16)> {
+    let uri = ServerUri::parse(uri)?;
+    let is_expected = uri.scheme.eq_ignore_ascii_case(expected_scheme);
+    is_expected.then(|| (uri.host, uri.port.unwrap_or(default_port)))
 }
 
 #[cfg(test)]
@@ -764,7 +741,8 @@ mod tests {
             ("coap://192.0.2.1:0", None),
             ("coap://192.0.2.1:+1", None),
             ("coap://192.0.2.1:65536", None),
-            ("coap://192.0.2.1/rd", None),
+            ("coap://a%2Eexample/path?query", Some(("a.example", 5683))),
+            ("coap://192.0.2.1#rd", None),
             ("coap://me@192.0.2.1", None),
             ("coap://2001:db8::1", None),
             ("coap://[2001:db8::1", None),
@@ -772,7 +750,9 @@ mod tests {
             ("coap://[example.com]", None),
         ] {
             let account = SecurityAccount::server(1, uri, Credentials::None);
-            assert_eq!(coap_server(&account), expected, "{uri}");
+            let server = coap_server(&account);
+            let server = server.as_ref().map(|(host, port)| (&**host, *port));
+            assert_eq!(server, expected, "{uri}");
         }
     }
 
@@ -797,7 +777,7 @@ mod tests {
         };
         let find = |uri, credentials| {
             let account = SecurityAccount::server(1, uri, credentials);
-            coaps_server(&account).map(|(host, port, _)| (alloc::string::String::from(host), port))
+            coaps_server(&account).map(|(host, port, _)| (host.into_owned(), port))
         };
         for (uri, port) in [
             ("coaps://192.0.2.1", 5684),
@@ -910,7 +890,7 @@ mod tests {
             key: vec![2; 16],
         };
         let (host, port, keys) = dtls_server(&shared).unwrap();
-        assert_eq!((host, port), ("192.0.2.1", 5684));
+        assert_eq!((&*host, port), ("192.0.2.1", 5684));
         assert!(matches!(keys, DtlsKeys::PreSharedKey(_)));
     }
 }
