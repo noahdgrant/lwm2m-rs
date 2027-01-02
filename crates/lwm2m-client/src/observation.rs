@@ -1441,11 +1441,12 @@ impl Observation {
     /// came after that this one has told or stored itself.
     fn take_older(&mut self, other: Self) {
         let last = (!other.known && !other.last.repeats).then_some(other.last);
-        let mut older: VecDeque<_> = other.stored.into_iter().chain(last).collect();
-        older.retain(|report| report.at < self.since);
-        older.append(&mut self.stored);
-        older.make_contiguous().sort_by_key(|report| report.at);
-        self.stored = older;
+        let older = other.stored.into_iter().chain(last);
+        // Each goes to its place, the last one first, as a sort takes kilobytes of flash.
+        for report in older.rev().filter(|report| report.at < self.since) {
+            let before = self.stored.partition_point(|other| other.at < report.at);
+            self.stored.insert(before, report);
+        }
         self.since = self.since.min(other.since);
         // Each has the numbers of its own, and they say which came first.
         let all = self.stored.iter_mut().chain([&mut self.last]);

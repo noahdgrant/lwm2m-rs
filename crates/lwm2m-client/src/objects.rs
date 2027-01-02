@@ -36,7 +36,7 @@ use lwm2m_core::{
 use crate::{
     bootstrap::Change,
     later::Request,
-    object::{CanWrite, Contents, Definition, Error, Object, Resource, Values},
+    object::{CanWrite, Contents, Definition, Error, Object, Resource, Values, by_id},
 };
 
 /// The bindings of a client that is reached over UDP.
@@ -218,9 +218,7 @@ impl SecurityAccount {
         let values = values.into_iter();
         #[cfg(feature = "certificates")]
         let values = values.chain(handshake::values(&self.handshake));
-        values
-            .filter_map(|(resource, contents)| Some((resource, contents?)))
-            .collect()
+        by_id(values.filter_map(|(resource, contents)| Some((resource, contents?))))
     }
 }
 
@@ -565,7 +563,7 @@ impl ServerInstance {
     fn values(&self) -> Values {
         let number = |number: Option<u32>| number.map(|number| i64::from(number).into());
         let unsigned = |number: Option<u32>| number.map(|number| unsigned(number.into()));
-        [
+        let values = [
             (0, number(Some(self.short_server_id.into()))),
             (1, number(Some(self.lifetime))),
             (2, number(self.default_min_period)),
@@ -583,10 +581,9 @@ impl ServerInstance {
             (19, unsigned(self.sequence_delay)),
             (20, unsigned(self.sequence_count)),
             (23, self.mute_send.map(Into::into)),
-        ]
-        .into_iter()
-        .filter_map(|(resource, contents)| Some((resource, contents?)))
-        .collect()
+        ];
+        let values = values.into_iter();
+        by_id(values.filter_map(|(resource, contents)| Some((resource, contents?))))
     }
 
     /// The optional resource with this ID.
@@ -1008,21 +1005,18 @@ impl Device {
     fn contents(&self, resource: u16) -> Option<Contents> {
         let text = |text: &Option<String>| text.clone().map(Contents::from);
         let number = |number: Option<i64>| number.map(Contents::from);
-        let numbers = |numbers: &BTreeMap<u16, i64>| {
-            let copied = numbers.iter().map(|(id, number)| (*id, *number));
-            (!numbers.is_empty()).then(|| copied.collect::<Contents>())
-        };
         let of_sources = |given: &BTreeMap<u16, i64>| {
-            let mut given = given.clone();
-            given.retain(|id, _| self.power_sources.contains_key(id));
-            numbers(&given)
+            let is_there = |(id, _): &(&u16, _)| self.power_sources.contains_key(id);
+            let mut given = given.iter().filter(is_there).peekable();
+            given.peek()?;
+            Some(given.map(|(id, number)| (*id, *number)).collect())
         };
         match resource {
             0 => text(&self.manufacturer),
             1 => text(&self.model_number),
             2 => text(&self.serial_number),
             3 => text(&self.firmware_version),
-            6 => numbers(&self.power_sources),
+            6 => of_sources(&self.power_sources),
             7 => of_sources(&self.power_source_voltages),
             8 => of_sources(&self.power_source_currents),
             9 => number(self.battery_level.map(i64::from)),

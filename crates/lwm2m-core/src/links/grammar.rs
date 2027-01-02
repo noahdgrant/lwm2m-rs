@@ -2,6 +2,9 @@
 
 use core::{net::Ipv6Addr, ops::RangeInclusive};
 
+/// Whether a character is allowed. It is a pointer, as a copy of the code for each takes flash.
+type Allowed = fn(char) -> bool;
+
 /// How the value of an attribute is there.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Form {
@@ -49,7 +52,7 @@ pub(super) fn is_parameter(name: &str, form: Form, value: &str) -> bool {
     }
 }
 
-fn is_some(text: &str, is_allowed: impl Fn(char) -> bool) -> bool {
+fn is_some(text: &str, is_allowed: Allowed) -> bool {
     !text.is_empty() && text.chars().all(is_allowed)
 }
 
@@ -107,26 +110,9 @@ fn is_extended(text: &str) -> bool {
 /// A `Language-Tag` (RFC 5646, section 2.1).
 fn is_language(text: &str) -> bool {
     /// Those that are not as the rest.
-    const IRREGULAR: [&str; 17] = [
-        "en-GB-oed",
-        "i-ami",
-        "i-bnn",
-        "i-default",
-        "i-enochian",
-        "i-hak",
-        "i-klingon",
-        "i-lux",
-        "i-mingo",
-        "i-navajo",
-        "i-pwn",
-        "i-tao",
-        "i-tay",
-        "i-tsu",
-        "sgn-BE-FR",
-        "sgn-BE-NL",
-        "sgn-CH-DE",
-    ];
-    if IRREGULAR.iter().any(|tag| tag.eq_ignore_ascii_case(text)) {
+    const IRREGULAR: &str = "en-GB-oed i-ami i-bnn i-default i-enochian i-hak i-klingon i-lux i-mingo i-navajo \
+        i-pwn i-tao i-tay i-tsu sgn-BE-FR sgn-BE-NL sgn-CH-DE";
+    if (IRREGULAR.split(' ')).any(|tag| tag.eq_ignore_ascii_case(text)) {
         return true;
     }
     let is = |tag: &str, length: RangeInclusive<usize>, of: fn(&u8) -> bool| {
@@ -170,13 +156,13 @@ fn is_language(text: &str) -> bool {
 }
 
 /// Whether all of it is allowed, or percent-encoded.
-fn is_encoded(text: &str, is_allowed: impl Fn(char) -> bool) -> bool {
+fn is_encoded(text: &str, is_allowed: Allowed) -> bool {
     let mut parts = text.split('%');
-    parts.next().unwrap_or_default().chars().all(&is_allowed)
+    parts.next().unwrap_or_default().chars().all(is_allowed)
         && parts.all(|part| {
             let code = part.as_bytes().get(..2);
             code.is_some_and(|code| code.iter().all(u8::is_ascii_hexdigit))
-                && part.chars().skip(2).all(&is_allowed)
+                && part.chars().skip(2).all(is_allowed)
         })
 }
 
@@ -204,7 +190,7 @@ fn is_uri(text: &str) -> bool {
 /// What a URI has after its scheme.
 fn is_relative(text: &str) -> bool {
     let is_in_path = |c: char| is_in_host(c) || ":@/".contains(c);
-    let is_after = |c: char| is_in_path(c) || c == '?';
+    let is_after = |c: char| is_in_host(c) || ":@/?".contains(c);
     let (text, fragment) = text.split_once('#').unwrap_or((text, ""));
     let (text, query) = text.split_once('?').unwrap_or((text, ""));
     let (authority, path) = match text.strip_prefix("//") {

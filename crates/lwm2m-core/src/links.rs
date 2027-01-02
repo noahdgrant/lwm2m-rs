@@ -40,10 +40,10 @@ pub fn well_known(request: &Packet, links: impl FnOnce() -> String) -> Option<Pa
         return None;
     }
     let mut response = Packet::new();
-    let accept = request.get_options_as::<OptionValueU16>(CoapOption::Accept);
-    let mut accept = accept.into_iter().flatten().flatten().map(|value| value.0);
+    let accept = request.get_option(CoapOption::Accept).into_iter().flatten();
+    let mut accept = accept.filter_map(|value| OptionValueU16::try_from(value.clone()).ok());
     let code = match request.header.code {
-        MessageClass::Request(RequestType::Get) if accept.any(|accept| accept != LINK_FORMAT) => {
+        MessageClass::Request(RequestType::Get) if accept.any(|accept| accept.0 != LINK_FORMAT) => {
             ResponseType::NotAcceptable
         }
         MessageClass::Request(RequestType::Get) => {

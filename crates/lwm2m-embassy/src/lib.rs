@@ -170,7 +170,7 @@
 //!   `/0/x/13`). An account with a SHA-384 or a SHA-512 hash is refused.
 //! - With a server that shows another key there is no session, and `Client::dtls_failure` has
 //!   `DtlsFailure::OtherPublicKey`.
-//! - It takes more. In the example for the DWM3001CDK that is 58 KiB of flash. In an emulated Cortex-M4F,
+//! - It takes more. In the example for the DWM3001CDK that is 59 KiB of flash. In an emulated Cortex-M4F,
 //!   the session alone took 5.2 KiB of the heap at most in its handshake, and not 2.8 KiB, and 11.4 KiB of
 //!   the stack, and not 8.5 KiB.
 //! - It computes for long, and **nothing else in the same executor runs meanwhile**. These are the

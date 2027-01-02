@@ -57,7 +57,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 
 - Without `dtls`, in `lwm2m` or `lwm2m-tokio`, there is only NoSec. So SEC-001-C-M, SEC-002-S-M, SEC-006-S-M and both BOOT-010 are a no, and all of these are mandatory.
 - Without `cbc` a server does not have the two cipher suites with CBC, which it MUST have (Transport 5.2.8).
-- `lwm2m-embassy`, or the feature `embassy`, has the client only. With its feature `dtls`, which is off by default there, it has DTLS with pre-shared keys, and with `raw-public-keys` also raw public keys. RFC 7252, section 9, has those as mandatory, so a device that is to conform needs that feature, though SEC-003-C-O is optional. They take 58 KiB of flash more in the [example](examples/dwm3001cdk), which is why they are off by default. Without `dtls` there is only NoSec, and SEC-001-C-M and BOOT-010-C-M are a no.
+- `lwm2m-embassy`, or the feature `embassy`, has the client only. With its feature `dtls`, which is off by default there, it has DTLS with pre-shared keys, and with `raw-public-keys` also raw public keys. RFC 7252, section 9, has those as mandatory, so a device that is to conform needs that feature, though SEC-003-C-O is optional. They take 59 KiB of flash more in the [example](examples/dwm3001cdk), which is why they are off by default. Without `dtls` there is only NoSec, and SEC-001-C-M and BOOT-010-C-M are a no.
 - `lwm2m-client` and `lwm2m-server` by themselves have no sockets and no DTLS: these are the application's then.
 - Without `access-control`, SEC-008-C-O and OBJ-003-C-O are a no, and without `firmware-update` OBJ-006-C-O is. All three are optional.
 

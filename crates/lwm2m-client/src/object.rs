@@ -899,9 +899,11 @@ impl Resource {
         match contents {
             Contents::Single(value) if !self.multiple => fit(value).map(Contents::Single),
             Contents::Multiple(values) if self.multiple => {
-                let values = values.into_iter();
-                let values = values.map(|(id, value)| Some((id, fit(value)?)));
-                values.collect::<Option<_>>().map(Contents::Multiple)
+                let mut fitted = BTreeMap::new();
+                for (id, value) in values {
+                    fitted.insert(id, fit(value)?);
+                }
+                Some(Contents::Multiple(fitted))
             }
             _ => None,
         }
@@ -952,13 +954,18 @@ impl<T: Into<Value>> From<T> for Contents {
 
 impl<T: Into<Value>> FromIterator<(u16, T)> for Contents {
     fn from_iter<I: IntoIterator<Item = (u16, T)>>(values: I) -> Self {
-        // To collect them would sort them first, and that code takes kilobytes of flash.
-        let mut instances = BTreeMap::new();
-        for (id, value) in values {
-            instances.insert(id, value.into());
-        }
-        Self::Multiple(instances)
+        let values = values.into_iter().map(|(id, value)| (id, value.into()));
+        Self::Multiple(by_id(values))
     }
+}
+
+/// Collects them. `collect` would sort them first, and that code takes kilobytes of flash.
+pub(crate) fn by_id<T>(all: impl IntoIterator<Item = (u16, T)>) -> BTreeMap<u16, T> {
+    let mut by_id = BTreeMap::new();
+    for (id, it) in all {
+        by_id.insert(id, it);
+    }
+    by_id
 }
 
 impl Contents {

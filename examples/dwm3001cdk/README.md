@@ -73,7 +73,7 @@ LWM2M_IDENTITY=my-device cargo run --release --features raw-public-keys
 
 The board computes for 2 seconds or more before it first connects, and for 0.9 seconds or more before each later connection and in each handshake that does not go on with the last session, as the emulator counts its instructions. It does nothing else meanwhile, and its watchdog waits for 8 seconds.
 
-**Fewer than 5 KiB of the 512 KiB of flash are left**, and that only as `.cargo/config.toml` has the smaller SHA-256 of the crate `sha2`. An application with more to do needs a larger chip, or has to leave something out. When this example no longer fits, the linker ends the build with `will not fit in region 'FLASH'`, and `scripts/example.sh` says what that means.
+**Some 7 KiB of the 512 KiB of flash are left**, and that only as `.cargo/config.toml` has the smaller SHA-256 of the crate `sha2`. An application with more to do needs a larger chip, or has to leave something out. When this example no longer fits, the linker ends the build with `will not fit in region 'FLASH'`, and `scripts/example.sh` says what that means.
 
 ## Size
 
@@ -81,10 +81,10 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`, or `"z"` 
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 440 KiB | 79 KiB |
-| With the client and DTLS (`--features dtls`) | 449 KiB | 103 KiB |
-| With the client and raw public keys (`--features raw-public-keys`) | 507 KiB | 103 KiB |
-| With the client and DTLS for a run of days (`--features soak,dtls`) | 494 KiB | 107 KiB |
+| With the client | 441 KiB | 79 KiB |
+| With the client and DTLS (`--features dtls`) | 446 KiB | 103 KiB |
+| With the client and raw public keys (`--features raw-public-keys`) | 505 KiB | 103 KiB |
+| With the client and DTLS for a run of days (`--features soak,dtls`) | 492 KiB | 107 KiB |
 | Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
 
 Of the RAM, 56 KiB is the heap, and 80 KiB with DTLS, as a handshake can take 15 KiB of it when someone forges datagrams. The README of the [STM32 example](../stm32-nucleo#with-dtls) says what DTLS takes of the heap and the stack, in an emulator. The rest of the chip's 128 KiB is for the stack.
