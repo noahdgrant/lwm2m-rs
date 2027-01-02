@@ -7,8 +7,10 @@ use std::{
 };
 
 use embassy_time::MockDriver;
-use lwm2m_core::dtls::HandshakeParams;
-use lwm2m_embassy::{RawPublicKeys, dtls_server};
+use lwm2m_core::{bootstrap::Matching, dtls::HandshakeParams};
+use lwm2m_embassy::{PublicKeyIdentifier, RawKeyPair, RawPublicKey, RawPublicKeys, dtls_server};
+
+use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::raw_keys::{keys, pair, shown};
@@ -155,6 +157,28 @@ fn a_device_refuses_a_server_with_another_raw_public_key_and_tells_it() {
     let failed = world.until_event(100);
     assert!(matches!(failed, Event::RegisterFailed { .. }), "{failed:?}");
     assert_eq!(world.registration(), None);
+}
+
+/// RFC 7252, section 9.1.3.2.1.
+#[test]
+fn a_device_can_know_its_server_by_the_identifier_of_its_key() {
+    for (server, is_right) in [(SERVER_KEY, true), (OTHER_KEY, false)] {
+        let own = pair(DEVICE_KEY);
+        let own = RawKeyPair::new(RawPublicKey::new(own.public).unwrap(), own.private).unwrap();
+        let identifier = PublicKeyIdentifier::sha_256_120(&pair(server).public);
+        let keys = RawPublicKeys::with_identifier(own, identifier);
+        let (mut world, front) = with_keys(keys, USUAL);
+        world.client.register();
+        if is_right {
+            assert_eq!(world.until_event(1), Event::Registered);
+            assert_works(&mut world, &front);
+        } else {
+            world.settle();
+            let failure = world.client.dtls_failure();
+            assert_eq!(failure, Some(DtlsFailure::OtherPublicKey));
+            assert!(front.connected.borrow().is_empty());
+        }
+    }
 }
 
 /// Flips the last bit of the signature in a ServerKeyExchange, if the datagram has one (RFC 8422, section 5.4).
@@ -343,7 +367,7 @@ struct Provided {
 fn provided(
     number: usize,
     config: lwm2m_client::endpoint::Config,
-    write: fn(Configuration, Account) -> Configuration,
+    write: impl Fn(Configuration, Account) -> Configuration + 'static,
 ) -> Provided {
     const FACTORY_KEY: u8 = 4;
     const PROVISIONING_KEY: u8 = 5;
@@ -423,6 +447,31 @@ fn provided(
         provisioning,
         servers: fronts,
         turns,
+    }
+}
+
+/// LwM2M Core 1.1, appendix E.1: Matching Type 1 has the SHA-256 hash of the key.
+#[test]
+fn an_endpoint_registers_with_a_server_of_which_a_bootstrap_gives_the_hash() {
+    for (server, is_right) in [(SERVER_KEY, true), (OTHER_KEY, false)] {
+        let mut it = provided(1, default_endpoint_config(), move |to, mut account| {
+            account.handshake.matching = Matching::Sha256;
+            if let Credentials::RawPublicKey {
+                server_public_key, ..
+            } = &mut account.credentials
+            {
+                *server_public_key = Sha256::digest(pair(server).public).to_vec();
+            }
+            to.server(&account)
+        });
+        let connected = Rc::clone(&it.servers[0].connected);
+        if is_right {
+            it.world.until(30, |_| it.endpoint.is_registered(1));
+        } else {
+            it.world.pass(30);
+            assert!(!it.endpoint.is_registered(1));
+        }
+        assert_eq!(connected.borrow().is_empty(), !is_right);
     }
 }
 

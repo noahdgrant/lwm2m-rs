@@ -22,7 +22,7 @@ use crate::link::Last;
 #[cfg(feature = "dtls")]
 use crate::{DtlsFailure, PreSharedKey};
 #[cfg(feature = "raw-public-keys")]
-use crate::{DtlsKeys, RawKeyPair, RawPublicKey, RawPublicKeys};
+use crate::{DtlsKeys, PublicKeyIdentifier, RawKeyPair, RawPublicKey, RawPublicKeys};
 use crate::{
     client::{Buffers, DATAGRAMS, default_client_config, own_address, until, until_changed},
     link::{Arrived, Link, Machine, Remote},
@@ -675,8 +675,8 @@ pub fn coaps_server(account: &SecurityAccount) -> Option<(Cow<'_, str>, u16, Pre
 /// [`Remote::secure`]: those that [`coaps_server`] gives, and raw public keys (1 in `/0/x/2`).
 ///
 /// With raw public keys it is `None` too when a key is not one that [`RawPublicKey`] and [`RawKeyPair`]
-/// take, when Matching Type (`/0/x/13`) says that the account has only a hash of the server's key and not
-/// all of it, when Certificate Usage (`/0/x/15`) is not that of the server's own key, or when the account
+/// take, when Matching Type (`/0/x/13`) says that the account has a hash of the server's key other than the
+/// SHA-256 one, when that is not 32 bytes long, when Certificate Usage (`/0/x/15`) is not that of the server's own key, or when the account
 /// has cipher suites (`/0/x/16`) without TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8. SNI (`/0/x/14`) is as in
 /// `coaps_server`.
 #[cfg(feature = "raw-public-keys")]
@@ -692,8 +692,7 @@ pub fn dtls_server(account: &SecurityAccount) -> Option<(Cow<'_, str>, u16, Dtls
     let (host, port) = host_and_port(&account.uri, "coaps", COAPS_PORT)?;
     let options = &account.handshake;
     // The other usages are about who has signed a certificate.
-    if options.matching != Matching::Exact
-        || options.usage != CertificateUsage::DomainIssuedCertificate
+    if options.usage != CertificateUsage::DomainIssuedCertificate
         || !(options.cipher_suites.is_empty()
             || options.cipher_suites.contains(&ECDHE_ECDSA_AES128_CCM_8))
     {
@@ -701,8 +700,15 @@ pub fn dtls_server(account: &SecurityAccount) -> Option<(Cow<'_, str>, u16, Dtls
     }
     let own = RawPublicKey::new(public_key.as_slice()).ok()?;
     let own = RawKeyPair::new(own, private_key.as_slice()).ok()?;
-    let server = RawPublicKey::new(server_public_key.as_slice()).ok()?;
-    let mut keys = RawPublicKeys::new(own, server);
+    let server = server_public_key.as_slice();
+    let mut keys = match options.matching {
+        Matching::Exact => RawPublicKeys::new(own, RawPublicKey::new(server).ok()?),
+        Matching::Sha256 => {
+            let hash = server.try_into().ok()?;
+            RawPublicKeys::with_identifier(own, PublicKeyIdentifier::of_hash(hash))
+        }
+        _ => return None,
+    };
     if let Some(name) = &options.server_name {
         keys = keys.with_server_name(name).ok()?;
     }
@@ -874,7 +880,23 @@ mod tests {
             found(&account)
         };
         assert_eq!(with(&|it| it.uri = "coap://192.0.2.1".into()), None);
-        assert_eq!(with(&|it| it.handshake.matching = Matching::Sha256), None);
+        let hashed = |matching, hash: &[u8]| {
+            with(&|it| {
+                it.handshake.matching = matching;
+                let Credentials::RawPublicKey {
+                    server_public_key, ..
+                } = &mut it.credentials
+                else {
+                    panic!("it has raw public keys");
+                };
+                *server_public_key = hash.to_vec();
+            })
+        };
+        assert_eq!(hashed(Matching::Sha256, &[1; 32]), expected);
+        assert_eq!(hashed(Matching::Sha256, &public(2)), None);
+        assert_eq!(hashed(Matching::Sha256, &[1; 31]), None);
+        assert_eq!(hashed(Matching::Sha384, &[1; 48]), None);
+        assert_eq!(hashed(Matching::Sha512, &[1; 64]), None);
         assert_eq!(with(&|it| it.handshake.usage = CaConstraint), None);
         let suites = |suites: &[u16]| with(&|it| it.handshake.cipher_suites = suites.to_vec());
         assert_eq!(suites(&[PSK_AES128_CCM_8]), None);

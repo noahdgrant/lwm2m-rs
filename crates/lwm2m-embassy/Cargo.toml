@@ -32,7 +32,7 @@ dtls = [
   "lwm2m-client/certificates",
 ]
 # Raw public keys too, which take much more of the flash.
-raw-public-keys = ["dtls", "dep:p256"]
+raw-public-keys = ["dtls", "dep:p256", "lwm2m-core/raw-public-keys"]
 
 [dependencies]
 aes = { version = "0.9", default-features = false, optional = true }

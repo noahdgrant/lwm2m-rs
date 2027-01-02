@@ -63,7 +63,7 @@ With the feature `firmware-update` of `lwm2m-client`, a server can [update the f
 
 There are examples for a [DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk), with an nRF52833, and for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which say how much flash and RAM they take. The first has run on its board, and `Bootstrap` was tried there in a changed copy, but `Endpoint` was not. The second only builds, and has not. The tests run on a computer.
 
-With the feature `dtls` a server can be reached over `coaps`, with a pre-shared key: give `run` a `Remote::secure(address, PreSharedKey::new(identity, key)?)` in place of the address. With the feature `raw-public-keys` it can also be `RawPublicKeys::new(own_key_pair, servers_key)`, which a device needs for all that CoAP has as mandatory (RFC 7252, section 9). That goes for `Client`, `Bootstrap` and `Endpoint`. Without it everything is sent in the clear, also the keys that a bootstrap server gives, and anyone on the network can read and forge it.
+With the feature `dtls` a server can be reached over `coaps`, with a pre-shared key: give `run` a `Remote::secure(address, PreSharedKey::new(identity, key)?)` in place of the address. With the feature `raw-public-keys` it can also be `RawPublicKeys::new(own_key_pair, servers_key)`, or `RawPublicKeys::with_identifier` with a hash of the server's key, which a device needs for all that CoAP has as mandatory (RFC 7252, section 9). That goes for `Client`, `Bootstrap` and `Endpoint`. Without it everything is sent in the clear, also the keys that a bootstrap server gives, and anyone on the network can read and forge it.
 
 | DTLS | |
 |---|---|

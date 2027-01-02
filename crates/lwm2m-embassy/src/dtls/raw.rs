@@ -4,7 +4,7 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 use core::fmt;
 
 use dtls::{Arc, Credentials, PeerRejected, PeerVerifier};
-use lwm2m_core::dtls::{HandshakeParams, MaxFragmentLength, name_to_ask_for};
+use lwm2m_core::dtls::{HandshakeParams, MaxFragmentLength, PublicKeyIdentifier, name_to_ask_for};
 
 use super::{
     DtlsKeys, Options,
@@ -105,12 +105,19 @@ impl fmt::Debug for RawKeyPair {
     }
 }
 
+/// What the device knows of the public key of its server.
+#[derive(Clone, Debug)]
+enum Known {
+    Whole(RawPublicKey),
+    Identifier(PublicKeyIdentifier),
+}
+
 /// The key pair of the device, the public key that the server has to show, and the name of that server
 /// if it has to be told.
 #[derive(Clone)]
 pub struct RawPublicKeys {
     own: RawKeyPair,
-    server: RawPublicKey,
+    server: Known,
     pub(super) options: Options,
 }
 
@@ -120,6 +127,16 @@ impl RawPublicKeys {
     /// section 5.2.8.2). Otherwise it tells it so with an alert, and the session has failed with
     /// [`DtlsFailure::OtherPublicKey`](crate::DtlsFailure::OtherPublicKey).
     pub fn new(own: RawKeyPair, server: RawPublicKey) -> Self {
+        Self::knowing(own, Known::Whole(server))
+    }
+
+    /// The same when the device knows the server by the identifier of its public key (RFC 7252, section
+    /// 9.1.3.2.1), and not by the key itself. Each byte of it has to be the same.
+    pub fn with_identifier(own: RawKeyPair, server: PublicKeyIdentifier) -> Self {
+        Self::knowing(own, Known::Identifier(server))
+    }
+
+    fn knowing(own: RawKeyPair, server: Known) -> Self {
         Self {
             own,
             server,
@@ -196,11 +213,15 @@ impl From<RawPublicKeys> for DtlsKeys {
 }
 
 /// The raw public key that the server has to show.
-struct Pinned(RawPublicKey);
+struct Pinned(Known);
 
 impl PeerVerifier for Pinned {
     fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
-        match public_key == self.0.as_der() {
+        let is_right = match &self.0 {
+            Known::Whole(known) => public_key == known.as_der(),
+            Known::Identifier(known) => known.is_of(public_key),
+        };
+        match is_right {
             true => Ok(None),
             false => Err(PeerRejected::CertificateUnknown),
         }
@@ -354,8 +375,7 @@ mod tests {
 
     #[test]
     fn only_the_whole_key_of_the_server_is_taken() {
-        let pinned = Pinned(public());
-        assert_eq!(pinned.verify_raw_public_key(&decode(PUBLIC)), Ok(None));
+        let identifier = PublicKeyIdentifier::sha_256_120(&decode(PUBLIC));
         let mut wrong = vec![other().0.0, Vec::new(), decode(PUBLIC)[..90].to_vec()];
         wrong.push([decode(PUBLIC), vec![0]].concat());
         for at in 0..decode(PUBLIC).len() {
@@ -363,9 +383,13 @@ mod tests {
             changed[at] ^= 1;
             wrong.push(changed);
         }
-        for key in wrong {
-            let refused = Err(PeerRejected::CertificateUnknown);
-            assert_eq!(pinned.verify_raw_public_key(&key), refused);
+        for known in [Known::Whole(public()), Known::Identifier(identifier)] {
+            let pinned = Pinned(known);
+            assert_eq!(pinned.verify_raw_public_key(&decode(PUBLIC)), Ok(None));
+            for key in &wrong {
+                let refused = Err(PeerRejected::CertificateUnknown);
+                assert_eq!(pinned.verify_raw_public_key(key), refused);
+            }
         }
     }
 }

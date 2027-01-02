@@ -34,6 +34,15 @@ impl PublicKeyIdentifier {
         Ok(Self { suite, hash })
     }
 
+    /// That with all of this SHA-256 hash of a public key in DER, as an account has with the Matching Type 1
+    /// (`/0/x/13`).
+    pub fn of_hash(hash: [u8; 32]) -> Self {
+        Self {
+            suite: SHA_256,
+            hash,
+        }
+    }
+
     /// The identifier `sha-256-120` of a public key in DER, to look for it among those that are known.
     pub fn sha_256_120(public_key: &[u8]) -> Self {
         Self::with_suite(SHA_256_120, public_key)
@@ -68,12 +77,13 @@ impl fmt::Debug for PublicKeyIdentifier {
     }
 }
 
+const SHA_256: u8 = 1;
 const SHA_256_120: u8 = 3;
 
 /// How many bytes of the hash an identifier has (RFC 6920, section 9.4).
 const fn length(suite: u8) -> Option<usize> {
     match suite {
-        1 => Some(32),
+        SHA_256 => Some(32),
         2 => Some(16),
         SHA_256_120 => Some(15),
         _ => None,
@@ -141,6 +151,12 @@ mod tests {
             assert!(PublicKeyIdentifier::new(&of(length - 1)).is_err());
             assert!(PublicKeyIdentifier::new(&[&of(length)[..], &[0]].concat()).is_err());
         }
+        let whole = PublicKeyIdentifier::of_hash(hash.into());
+        assert_eq!(
+            Ok(whole),
+            PublicKeyIdentifier::new(&[&[1], &hash[..]].concat())
+        );
+        assert!(whole.is_of(&key));
         // The shorter ones, and what is not known.
         for (suite, length) in [(0, 15), (4, 12), (5, 8), (6, 4), (7, 32), (63, 15)] {
             let identifier = [&[suite], &hash[..length]].concat();

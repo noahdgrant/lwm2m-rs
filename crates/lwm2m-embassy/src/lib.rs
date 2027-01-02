@@ -165,8 +165,9 @@
 //!
 //! - The cipher suite is `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8`, and the only curve is P-256 (RFC 7252,
 //!   section 9.1.3.2). The server has to have them too.
-//! - The public key of the server has to be known in full. An account that has only a hash of it is
-//!   refused.
+//! - The server can also be known by the identifier of its public key (RFC 7252, section 9.1.3.2.1), with
+//!   `RawPublicKeys::with_identifier`, or in an account by the SHA-256 hash of the key (Matching Type 1,
+//!   `/0/x/13`). An account with a SHA-384 or a SHA-512 hash is refused.
 //! - With a server that shows another key there is no session, and `Client::dtls_failure` has
 //!   `DtlsFailure::OtherPublicKey`.
 //! - It takes more. In the example for the DWM3001CDK that is 58 KiB of flash. In an emulated Cortex-M4F,
@@ -287,6 +288,8 @@ pub use endpoint::{Endpoint, EndpointBuffers, StartError, default_endpoint_confi
 pub use link::Remote;
 #[cfg(feature = "dtls")]
 pub use lwm2m_core::dtls::{HandshakeParams, MaxFragmentLength};
+#[cfg(feature = "raw-public-keys")]
+pub use lwm2m_core::dtls::{NoPublicKeyIdentifier, PublicKeyIdentifier};
 pub use time::instant;
 
 /// Compiles the example in the README.
