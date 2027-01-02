@@ -1316,14 +1316,22 @@ fn values_in_pieces_count_as_transfers() {
     assert_eq!(peer.code(second, &mut objects), "4.13");
 }
 
+#[cfg(feature = "access-control")]
 /// A device with two servers, which both observe the State and the Update Result.
 struct Several {
     endpoint: Endpoint<fn(&mut [u8])>,
-    objects: (Security, Server, Device, FirmwareUpdate<Flash>),
+    objects: (
+        Security,
+        Server,
+        Device,
+        FirmwareUpdate<Flash>,
+        lwm2m_client::objects::AccessControl,
+    ),
     peers: Vec<endpoint::Peer>,
     message_id: u16,
 }
 
+#[cfg(feature = "access-control")]
 impl Several {
     fn new() -> Self {
         let update = FirmwareUpdate::new(Flash::new()).with_pull([Protocol::Https]);
@@ -1332,6 +1340,7 @@ impl Several {
             Server::default(),
             Device::default(),
             update,
+            lwm2m_client::objects::AccessControl::default(),
         );
         for id in [1, 2] {
             let account = SecurityAccount::server(id, "coap://localhost", Credentials::None);
@@ -1414,6 +1423,7 @@ impl Several {
     }
 }
 
+#[cfg(feature = "access-control")]
 #[test]
 fn each_server_is_told_whatever_one_of_them_does() {
     let mut several = Several::new();

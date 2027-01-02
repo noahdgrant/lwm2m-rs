@@ -86,9 +86,9 @@ struct Things {
     server: Server,
     meters: Meters,
     device: Device,
-    /// Only in the runs where an account loses a right.
+    /// It has instances only in the runs where an account loses a right.
     #[cfg(feature = "access-control")]
-    access: Option<lwm2m_client::objects::AccessControl>,
+    access: lwm2m_client::objects::AccessControl,
     /// Without the feature a device can have several servers only with one of its own.
     #[cfg(not(feature = "access-control"))]
     access: OwnRights,
@@ -123,9 +123,6 @@ impl Objects for Things {
             1 => Some(&mut self.server),
             2 => Some(&mut self.meters),
             3 => Some(&mut self.device),
-            #[cfg(feature = "access-control")]
-            4 => Some(self.access.as_mut()?),
-            #[cfg(not(feature = "access-control"))]
             4 => Some(&mut self.access),
             _ => None,
         }
@@ -138,7 +135,6 @@ impl Things {
     fn permit(&mut self, lost: &BTreeSet<u16>) {
         use lwm2m_client::objects::{AccessControlInstance as Rights, AccessRights};
 
-        let access = self.access.get_or_insert_default();
         for (object, instance) in [(1, 1), (1, 3), (3, 0), (3300, 0), (3300, 1)] {
             let mut rights = Rights::new(object, instance, ACCOUNTS[0]);
             for id in ACCOUNTS {
@@ -148,7 +144,7 @@ impl Things {
                 };
                 rights.rights.insert(id, may);
             }
-            access.put(rights);
+            self.access.put(rights);
         }
     }
 
@@ -291,7 +287,7 @@ impl World {
             },
             device: Device::default(),
             #[cfg(feature = "access-control")]
-            access: None,
+            access: Default::default(),
             #[cfg(not(feature = "access-control"))]
             access: OwnRights,
         };

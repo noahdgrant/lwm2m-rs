@@ -15,7 +15,9 @@ use lwm2m_client::{
     Event as Said,
     bootstrap::Event as Bootstrapping,
     endpoint::{Config as EndpointConfig, Event as EndpointSaid},
-    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
+    objects::{
+        AccessControl, Credentials, Device, Security, SecurityAccount, Server as ServerObject,
+    },
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
@@ -350,7 +352,7 @@ async fn a_register_that_is_under_way_is_sent_again_from_the_new_address() {
 
 #[tokio::test]
 async fn a_device_registers_again_only_with_the_server_that_it_has_another_address_for() {
-    type Objects = (Security, ServerObject, Device);
+    type Objects = (Security, ServerObject, Device, AccessControl);
 
     let mut networks = [Network::new(), Network::new()];
     let (mut first, first_address) = udp_server().await;

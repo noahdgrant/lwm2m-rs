@@ -241,7 +241,8 @@ impl<O: Objects> Endpoint<O> {
     /// was suspended for longer than a lifetime, as that time is not counted.
     ///
     /// It is [`ClientError::NoAccount`] when there is no server, nor a bootstrap server, and
-    /// [`ClientError::NoObject`] when the Server or the Device object is not among the objects.
+    /// [`ClientError::NoObject`] when the Server or the Device object is not among the objects. With
+    /// several servers it is [`ClientError::NeedsAccessControl`] when the Access Control object is not.
     pub async fn start(&self) -> Result<(), ClientError> {
         ask(&self.commands, Command::Start).await?
     }

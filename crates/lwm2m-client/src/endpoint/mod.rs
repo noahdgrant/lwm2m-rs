@@ -426,11 +426,11 @@ pub enum StartError {
     /// The object with this ID is not there: the Server object (1) or the Device object (3), which
     /// have to be in each Register (LwM2M Core 1.1, section 6.2.1).
     NoObject(u16),
-    /// The device has accounts of several servers, the bootstrap server not counted, and the client was
-    /// built without the feature `access-control`, so that it can give them no rights. It can have
-    /// only one then (LwM2M Core 1.1.1, section 8), unless the application has an Access Control object
-    /// (2) of its own.
-    NeedsAccessControlFeature,
+    /// The device has accounts of several servers, the bootstrap server not counted, and no Access
+    /// Control object (2) among its objects, so that it can give them no rights. It can have only one then
+    /// (LwM2M Core 1.1.1, section 8). The object need not have instances: `objects::AccessControl`, of the
+    /// feature `access-control`, or one of the application.
+    NeedsAccessControl,
 }
 
 impl From<NoAccount> for StartError {
@@ -444,8 +444,8 @@ impl fmt::Display for StartError {
         f.write_str(match self {
             Self::NoAccount => "the device has no account for that",
             Self::NoObject(id) => no_object(*id),
-            Self::NeedsAccessControlFeature => {
-                "the device has several servers, which takes the feature access-control"
+            Self::NeedsAccessControl => {
+                "the device has several servers, which takes an Access Control object (2)"
             }
         })
     }
@@ -964,14 +964,14 @@ impl<R: Random + Clone> Endpoint<R> {
     /// The first bootstrap does not wait. Those after it do as if this had not been called, but for
     /// servers that the application has given another number, address or instance.
     ///
-    /// It is an error when the device has no account of any server, nor of a bootstrap server. So it
-    /// is when it has several servers and may not ([`StartError::NeedsAccessControlFeature`]), and when the Server (1) or the Device object (3) is not among the objects, and then nothing has
-    /// changed. The Server object need not have instances before a bootstrap.
+    /// It is an error when the device has no account of any server, nor of a bootstrap server. So it is
+    /// when it has several servers and no Access Control object ([`StartError::NeedsAccessControl`]), and
+    /// when the Server (1) or the Device object (3) is not among the objects, and then nothing has changed. The Server object need not have instances before a bootstrap.
     pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), StartError> {
         check_objects(objects)?;
         let accounts = bootstrap::servers(objects);
         if accounts.len() > 1 && !bootstrap::can_have_several(objects) {
-            return Err(StartError::NeedsAccessControlFeature);
+            return Err(StartError::NeedsAccessControl);
         }
         self.tell(objects);
         self.forgive(now);

@@ -25,7 +25,9 @@ use std::{
 use lwm2m_client::{
     Event as ClientEvent,
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
-    objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
+    objects::{
+        AccessControl, Credentials, Device, Security, SecurityAccount, Server, ServerInstance,
+    },
 };
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
@@ -101,7 +103,7 @@ struct Registered {
 
 struct Sim {
     endpoint: Endpoint<Shared>,
-    objects: (Security, Server, Device),
+    objects: (Security, Server, Device, AccessControl),
     nstart: usize,
     /// Whether there are so many accounts that not all can have a request outstanding. The network is
     /// there then, so that they do.
@@ -230,7 +232,7 @@ impl Sim {
 
     /// Adds an account, or removes it.
     fn change_account(&mut self, id: u16) {
-        let (security, server, _) = &mut self.objects;
+        let (security, server, ..) = &mut self.objects;
         if security.accounts.remove(&id).is_some() {
             server.accounts.remove(&id);
             return;

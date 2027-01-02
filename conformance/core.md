@@ -301,13 +301,13 @@ The rules are in our own words. "1.0.2" is the section of LwM2M 1.0.2 with the s
 
 ## 8 Access Control
 
-These rows are about a client with the feature `access-control`. One without it gives each server all rights, which the text has for a client with one server.
+These rows are about a client with the feature `access-control` and its object. One without an object 2 has one server only (8-3), which has all rights.
 
 | Rule | 1.0.2 | What it says | For | Have | Shown by |
 |---|---|---|---|---|---|
 | 8-1 | – | With several servers there are instances of the Access Control object, unless each server has all rights | Client | Yes | `a_device_without_rights_gives_each_server_all`. As 1.0 a client has to have them (`a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent`) |
 | 8-2 | – | A client with one server need not have such an instance, and that server has all rights then | Client | Yes | `a_device_without_rights_gives_each_server_all`. As 1.0 it has them also when there are instances: see 7.3-1 of [LwM2M 1.0.2](lwm2m-1.0.2.md#73-access-control) |
-| 8-3 | – | A client that cannot have such instances has one server only | Client | Yes | `a_device_that_can_give_no_rights_has_one_server`, `a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent`. That is one without the feature `access-control` and without an object 2 of the application: it does not start with several, and refuses a bootstrap that gives it several |
+| 8-3 | – | A client that cannot have such instances has one server only | Client | Yes | `a_device_that_can_give_no_rights_has_one_server`, `a_device_with_several_servers_and_no_access_control_object_is_told_so`, `a_device_with_several_servers_and_no_access_control_object_does_not_start`, `a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent`. That is one without an object 2, whatever the features of the crate are: it does not start with several, and refuses a bootstrap that gives it several |
 | 8.1.2.1-1 | 7.3.1.2.1 | A server creates instances of an object only with a right of its own, in the instance for that object | Client | Yes | `only_a_right_of_its_own_lets_a_server_create`, `the_only_server_in_1_0_creates_and_changes_rights_only_as_the_instances_say` |
 | 8.1.2.1-2 | 7.3.1.2.1 | Such an instance is made and changed in a bootstrap only | Client | Yes | `only_a_bootstrap_server_says_who_may_create`, `a_bootstrap_server_writes_and_reads_access_rights`, `the_only_server_in_1_0_creates_and_changes_rights_only_as_the_instances_say` |
 | 8.1.2.1-3 | 7.3.1.2.1 | That instance has 65535 as the ID of the instance that it is about, and as its owner | Client | Yes | `only_a_right_of_its_own_lets_a_server_create`, `only_a_bootstrap_server_says_who_may_create` |

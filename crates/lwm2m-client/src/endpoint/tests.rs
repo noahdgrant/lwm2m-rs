@@ -2857,7 +2857,7 @@ fn a_device_without_a_mandatory_object_does_not_start() {
 /// LwM2M Core 1.1.1, section 8.
 #[test]
 fn a_device_that_can_give_no_rights_has_one_server() {
-    for (servers, can_start) in [(1, true), (2, cfg!(feature = "access-control"))] {
+    for (servers, can_start) in [(1, true), (2, false)] {
         let mut world = World::new();
         for id in 1..=servers {
             world = world.server(id, Accept, any);
@@ -2865,12 +2865,12 @@ fn a_device_that_can_give_no_rights_has_one_server() {
         let objects = &mut world.objects;
         let mut objects = (&mut objects.0, &mut objects.1, &mut objects.2);
         let started = world.endpoint.start(&mut objects, world.now);
-        let refused = Err(StartError::NeedsAccessControlFeature);
+        let refused = Err(StartError::NeedsAccessControl);
         assert_eq!(started, if can_start { Ok(()) } else { refused });
         assert_eq!(world.endpoint.is_active(), can_start);
     }
-    let why = StartError::NeedsAccessControlFeature.to_string();
-    assert!(why.contains("access-control"), "{why}");
+    let why = StartError::NeedsAccessControl.to_string();
+    assert!(why.contains("Access Control"), "{why}");
 }
 
 #[test]

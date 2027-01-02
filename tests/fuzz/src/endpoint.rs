@@ -27,7 +27,9 @@ use lwm2m_client::{
     Values,
     bootstrap::{self, Change, Inconsistency, StoredError},
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
-    objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
+    objects::{
+        AccessControl, Credentials, Device, Security, SecurityAccount, Server, ServerInstance,
+    },
 };
 use lwm2m_core::{
     blockwise::Params,
@@ -206,7 +208,7 @@ impl Object for Large {
 
 struct End {
     endpoint: Endpoint<Shared>,
-    objects: (Security, Server, Device, Large),
+    objects: (Security, Server, Device, Large, AccessControl),
 }
 
 /// How the servers are in a case of more than ten days. Each has its limit for the bootstraps that
@@ -555,6 +557,7 @@ fn run(case: &mut Case) {
         Server::default(),
         Device::default(),
         Large::default(),
+        AccessControl::default(),
     );
     objects.1.can_bootstrap = style.map_or(rng.percent(70), |style| style == Style::Eager);
     if style.is_some() || rng.percent(85) {

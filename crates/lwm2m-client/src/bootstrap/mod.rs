@@ -377,10 +377,10 @@ pub enum Inconsistency {
     NoServer,
     /// There are more servers than [`Config::max_servers`].
     TooManyServers,
-    /// There are several servers, the bootstrap server not counted, and the client was built without the
-    /// feature `access-control`, so that it can give them no rights. It can have only one then (LwM2M
-    /// Core 1.1.1, section 8), unless the application has an Access Control object (2) of its own.
-    NeedsAccessControlFeature,
+    /// There are several servers, the bootstrap server not counted, and no Access Control object (2) among
+    /// the objects of the device, so that it can give them no rights. It can have only one then (LwM2M
+    /// Core 1.1.1, section 8). The object need not have instances.
+    NeedsAccessControl,
     /// There are accounts of several bootstrap servers.
     BootstrapServers,
     /// This instance of the Security or the Server object has no Short Server ID, has one that

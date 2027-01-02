@@ -29,7 +29,7 @@ use lwm2m_client::{
     AccountState, Event, Failure,
     bootstrap::{Changes, Failure as BootstrapFailure},
     endpoint::Event as EndpointEvent,
-    objects::{Credentials, Device, Security, SecurityAccount, Server},
+    objects::{AccessControl, Credentials, Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
@@ -60,7 +60,7 @@ const KEY: &[u8] = b"0123456789abcdef";
 const SECOND_KEY: &[u8] = b"another key, for another";
 const BOOTSTRAP_KEY: &[u8] = b"the key of the factory";
 
-type Objects = (Security, Server, Device);
+type Objects = (Security, Server, Device, AccessControl);
 
 /// A world whose server is there over DTLS, and whose client goes there with this key.
 fn with_key(key: &[u8]) -> (World, Front) {
@@ -1124,7 +1124,12 @@ fn objects() -> Objects {
     let account = SecurityAccount::bootstrap(uri, credentials);
     let mut server = Server::default();
     server.can_bootstrap = true;
-    (Security::new(account), server, Device::default())
+    (
+        Security::new(account),
+        server,
+        Device::default(),
+        AccessControl::default(),
+    )
 }
 
 fn remote(account: &SecurityAccount) -> Option<Remote> {
@@ -1176,7 +1181,12 @@ fn a_client_that_has_given_up_registers_with_the_key_that_a_bootstrap_gives_it()
     (config.retry.count, config.retry.sequence_count) = (2, 1);
     let client = Client::new(
         Register::new("device", LIFETIME),
-        (security, Server::new(1, LIFETIME), Device::default()),
+        (
+            security,
+            Server::new(1, LIFETIME),
+            Device::default(),
+            AccessControl::default(),
+        ),
         config,
         count as Random,
     );
@@ -2101,7 +2111,7 @@ fn a_bootstrap_server_is_told_over_dtls_when_an_object_refuses_what_was_stored()
     let ended = Rc::<RefCell<Option<Ended>>>::default();
     let (done, stack) = (Rc::clone(&ended), world.device);
     world.spawn(async move {
-        let (security, server, about) = objects();
+        let (security, server, about, _) = objects();
         let mut objects = (security, server, about, Fickle::default());
         let server = remote(&objects.0.accounts[&0]).unwrap();
         let mut buffers = Buffers::<1280>::new();

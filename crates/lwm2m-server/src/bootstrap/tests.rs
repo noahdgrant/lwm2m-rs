@@ -5,7 +5,7 @@ use core::cell::Cell;
 
 use lwm2m_client::{
     bootstrap::{self as client, Bootstrap},
-    objects::{Device, Security, SecurityAccount, Server},
+    objects::{AccessControl, Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
     blockwise::{ECHO, Event as Received, Failure, Params},
@@ -876,6 +876,7 @@ fn bootstrapped(
         Security::new(bootstrap),
         Server::new(3, 60),
         Device::default(),
+        AccessControl::default(),
     );
     if endpoint == "asked" {
         // It keeps the account it has, which is whole.
@@ -912,7 +913,7 @@ fn bootstrapped(
 /// Passes messages on until neither has any more.
 fn pass_all(
     client: &mut Bootstrap<fn(&mut [u8])>,
-    objects: &mut (Security, Server, Device),
+    objects: &mut impl lwm2m_client::Objects,
     server: &mut TestServer,
 ) {
     loop {

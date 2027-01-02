@@ -3,7 +3,7 @@
 //! A server's request gets to an object through a `Target` of the dispatcher, which is only made
 //! with a [`Need`]. So an operation cannot leave out to say which right it takes.
 //!
-//! Without the feature `access-control` a device has only one server ([`can_have_several`]), which may do
+//! Without an Access Control object a device has only one server ([`can_have_several`]), which may do
 //! everything. What [`lacks_rights`] says of LwM2M 1.0 is so with and without it.
 //!
 //! That is also so while the Access Control object has no instances. So the last one only goes where
@@ -169,9 +169,9 @@ pub(crate) fn permitted(objects: &mut dyn Objects, object: u16, need: Need) -> P
 
 /// Whether the device may have several servers, the bootstrap server not counted: it can only when it
 /// can give each of them rights (LwM2M Core 1.1.1, section 8, which calls it "Access Control-Enabled").
-/// Without the feature it is the object of the application, if there is one, that does so.
+/// That is when it has the object, which need not have instances.
 pub(crate) fn can_have_several(view: &mut View<'_>) -> bool {
-    cfg!(feature = "access-control") || view.objects().contains(&view::ACCESS_CONTROL)
+    view.objects().contains(&view::ACCESS_CONTROL)
 }
 
 /// Whether an Access Control object says anything. Also when it is not ours and does not say that it

@@ -693,7 +693,7 @@ impl Session {
             return Err(Inconsistency::AccessControl);
         }
         if servers.len() > 1 && !access::can_have_several(&mut view) {
-            return Err(Inconsistency::NeedsAccessControlFeature);
+            return Err(Inconsistency::NeedsAccessControl);
         }
         // What a Bootstrap-Delete has to take, and nothing can.
         let mut left = self.left.iter();

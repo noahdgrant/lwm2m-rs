@@ -116,12 +116,16 @@ pub enum StartError {
     /// The object with this ID is not there: the Server object (1) or the Device object (3), which
     /// a device has to have.
     NoObject(u16),
+    /// The device has accounts of several servers, and no Access Control object (2): see
+    /// [`NeedsAccessControl`](endpoint::StartError::NeedsAccessControl).
+    NeedsAccessControl,
 }
 
 impl From<endpoint::StartError> for StartError {
     fn from(error: endpoint::StartError) -> Self {
         match error {
             endpoint::StartError::NoObject(id) => Self::NoObject(id),
+            endpoint::StartError::NeedsAccessControl => Self::NeedsAccessControl,
             _ => Self::NoAccount,
         }
     }
@@ -135,6 +139,7 @@ impl fmt::Display for StartError {
                 write!(f, "the device has accounts of more than {most} servers")
             }
             Self::NoObject(id) => endpoint::StartError::NoObject(*id).fmt(f),
+            Self::NeedsAccessControl => endpoint::StartError::NeedsAccessControl.fmt(f),
         }
     }
 }

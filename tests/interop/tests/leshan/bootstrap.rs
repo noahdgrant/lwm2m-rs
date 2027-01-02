@@ -38,7 +38,7 @@ use crate::keys::{DEVICE, Keys, OTHER, SERVER, Template};
 
 const NAME: &str = "my-device";
 
-type Objects = (Security, ServerObject, Device);
+type Objects = (Security, ServerObject, Device, AccessControl);
 
 fn objects() -> Objects {
     let uri = format!("coap://127.0.0.1:{}", LeshanBootstrapServer::PORT);
@@ -48,6 +48,8 @@ fn objects() -> Objects {
         // From an earlier bootstrap.
         ServerObject::new(9, 60),
         Device::default(),
+        // Leshan gives it two servers.
+        AccessControl::default(),
     )
 }
 
@@ -208,9 +210,8 @@ async fn leshan_has_to_give_our_client_of_1_0_rights_with_several_servers() {
     let mut leshan = LeshanBootstrapServer::start(&network).await;
     let mut configuration = configuration(false);
     leshan.configure(NAME, &configuration).await;
-    let (security, servers, device) = objects();
-    let mut objects = (security, servers, device, AccessControl::default());
-    let bootstrap = |objects: &(Security, _, _, _)| {
+    let mut objects = objects();
+    let bootstrap = |objects: &Objects| {
         let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
         let mut config = default_bootstrap_config();
         config.version = ProtocolVersion::V1_0;
@@ -252,7 +253,7 @@ async fn leshan_deletes_everything_our_client_has_but_the_device() {
     configuration["toDelete"] = json!(["/"]);
     leshan.configure(NAME, &configuration).await;
 
-    let (security, servers, device) = objects();
+    let (security, servers, device, rights) = objects();
     let mut location = Location::default();
     location.position = Some(Position::new(1.0, 2.0, 3));
     let mut objects = (
@@ -262,6 +263,7 @@ async fn leshan_deletes_everything_our_client_has_but_the_device() {
         ConnectivityMonitoring::new(NetworkBearer::Ethernet, 0),
         location,
         ConnectivityStatistics::default(),
+        rights,
     );
     let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
     let bootstrap = Bootstrap::new(connector, BootstrapRequest::new(NAME)).unwrap();
@@ -300,8 +302,7 @@ async fn leshan_gives_our_client_the_rights_of_each_server() {
     });
     leshan.configure(NAME, &configuration).await;
 
-    let (security, servers, device) = objects();
-    let mut objects = (security, servers, device, AccessControl::default());
+    let mut objects = objects();
     let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
     let parameters = BootstrapRequest::new(NAME);
     let bootstrap = Bootstrap::new(connector, parameters).unwrap();

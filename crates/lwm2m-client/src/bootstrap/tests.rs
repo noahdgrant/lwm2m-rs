@@ -4515,9 +4515,9 @@ fn a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent() {
                 setup.access = None;
             }
             if is_consistent {
-                // Without the feature only an object of the application's own can give rights.
-                if servers > 1 && !has_object && !cfg!(feature = "access-control") {
-                    setup.refused_as(Inconsistency::NeedsAccessControlFeature);
+                // LwM2M Core 1.1.1, section 8.
+                if servers > 1 && !has_object {
+                    setup.refused_as(Inconsistency::NeedsAccessControl);
                     assert_eq!(setup.delete("/0/2"), ResponseType::Deleted);
                 }
                 assert_eq!(setup.finish(), ResponseType::Changed);

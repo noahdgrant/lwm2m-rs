@@ -65,6 +65,9 @@ pub enum ClientError {
     /// The object with this ID is not there: the Server object (1) or the Device object (3), which a
     /// device has to have ([`Endpoint`](crate::Endpoint)).
     NoObject(u16),
+    /// The device has accounts of several servers, and no Access Control object (2): see
+    /// [`NeedsAccessControl`](lwm2m_client::endpoint::StartError::NeedsAccessControl).
+    NeedsAccessControl,
     /// The values were not sent.
     Values(SendValuesError),
     /// The server is not known to have taken the values. It has not with [`Failure::Refused`], and
@@ -81,6 +84,7 @@ impl fmt::Display for ClientError {
             Self::CalledOff => f.write_str("the client registers again"),
             Self::NoAccount => f.write_str("the device has no account for that"),
             Self::NoObject(id) => StartError::NoObject(*id).fmt(f),
+            Self::NeedsAccessControl => StartError::NeedsAccessControl.fmt(f),
             Self::Values(error) => write!(f, "the values cannot be sent: {error}"),
             Self::Send(failure) => write!(f, "sending the values failed: {failure:?}"),
         }
@@ -99,6 +103,7 @@ impl From<StartError> for ClientError {
     fn from(error: StartError) -> Self {
         match error {
             StartError::NoObject(id) => Self::NoObject(id),
+            StartError::NeedsAccessControl => Self::NeedsAccessControl,
             _ => Self::NoAccount,
         }
     }

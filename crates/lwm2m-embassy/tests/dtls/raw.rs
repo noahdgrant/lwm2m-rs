@@ -386,6 +386,7 @@ fn provided(
         Security::new(SecurityAccount::bootstrap(uri, credentials)),
         Server::default(),
         Device::default(),
+        AccessControl::default(),
     );
     let parameters = Register::new("device", LIFETIME);
     let endpoint = Endpoint::new(parameters, objects, config, note_seed as Random);

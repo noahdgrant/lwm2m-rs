@@ -24,7 +24,7 @@ use lwm2m_client::{
     Event as ClientSaid, Failure as ClientFailure,
     bootstrap::{self, Event as BootstrapSaid, Failure},
     endpoint::{Config, Event},
-    objects::{Credentials, Device, Security, SecurityAccount, Server},
+    objects::{AccessControl, Credentials, Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
     data::{DataFormat, Node, Value},
@@ -44,7 +44,7 @@ const SECOND: u16 = PORT + 1;
 const THIRD: u16 = PORT + 2;
 const FOURTH: u16 = PORT + 3;
 
-type Objects = (Security, Server, Device);
+type Objects = (Security, Server, Device, AccessControl);
 type TestEndpoint = Rc<Endpoint<Objects, Random, SOCKETS>>;
 type Events = Rc<RefCell<Vec<Event>>>;
 
@@ -53,7 +53,26 @@ fn objects() -> Objects {
     let account = SecurityAccount::bootstrap(uri, Credentials::None);
     let mut server = Server::default();
     server.can_bootstrap = true;
-    (Security::new(account), server, Device::default())
+    (
+        Security::new(account),
+        server,
+        Device::default(),
+        AccessControl::default(),
+    )
+}
+
+/// LwM2M Core 1.1.1, section 8.
+#[test]
+fn a_device_with_several_servers_and_no_access_control_object_does_not_start() {
+    let (security, server, device, _) = with_accounts(objects(), &[(1, PORT), (2, SECOND)]);
+    let endpoint = Endpoint::<_, _, SOCKETS>::new(
+        Register::new("device", LIFETIME),
+        (security, server, device),
+        default_endpoint_config(),
+        count as Random,
+    );
+    let started = endpoint.unwrap().start();
+    assert_eq!(started, Err(StartError::NeedsAccessControl));
 }
 
 /// All of these servers, and no others.
@@ -695,7 +714,7 @@ fn a_device_with_accounts_of_more_servers_than_sockets_does_not_start() {
 
 #[test]
 fn a_device_without_a_mandatory_object_does_not_start() {
-    let (security, server, _) = objects();
+    let (security, server, ..) = objects();
     let endpoint = Endpoint::<_, _, SOCKETS>::new(
         Register::new("device", LIFETIME),
         (security, server),
@@ -1123,7 +1142,7 @@ fn a_first_change_that_waits_goes_on_when_the_device_is_back_at_the_same_address
     let provisioning = Provisioning::start(&mut world, || servers(&[(2, SECOND)]));
     let mut config = default_endpoint_config();
     config.listen = true;
-    let (security, server, device) = with_accounts(objects(), &[(1, PORT)]);
+    let (security, server, device, _) = with_accounts(objects(), &[(1, PORT)]);
     let objects = (security, server, device, Slow::default());
     let parameters = Register::new("device", LIFETIME);
     let endpoint = Endpoint::<_, _, SOCKETS>::new(parameters, objects, config, count as Random);

@@ -39,7 +39,7 @@ use tokio::{
     sync::{broadcast::Receiver, mpsc, oneshot, watch},
 };
 
-type Objects = (Security, ServerObject, Device);
+type Objects = (Security, ServerObject, Device, AccessControl);
 
 fn anywhere() -> SocketAddr {
     ([127, 0, 0, 1], 5683).into()
@@ -60,7 +60,12 @@ fn objects(bootstrap_server: SocketAddr) -> Objects {
     let account = SecurityAccount::bootstrap(uri, Credentials::None);
     let mut server = ServerObject::default();
     server.can_bootstrap = true;
-    (Security::new(account), server, Device::default())
+    (
+        Security::new(account),
+        server,
+        Device::default(),
+        AccessControl::default(),
+    )
 }
 
 /// Lets clients register or not.
@@ -598,6 +603,7 @@ async fn nothing_is_kept_for_a_server_whose_account_is_gone() {
         Security::new(account),
         ServerObject::new(1, 300),
         Device::default(),
+        AccessControl::default(),
     );
     let parameters = Register::new("device", 300);
     let (endpoint, driver) =
@@ -618,7 +624,7 @@ async fn nothing_is_kept_for_a_server_whose_account_is_gone() {
 
 #[tokio::test]
 async fn a_device_without_a_mandatory_object_is_told_which() {
-    let (security, server, _) = objects(anywhere());
+    let (security, server, ..) = objects(anywhere());
     let connect = |_: &(Security, ServerObject), _| UdpConnector::new("127.0.0.1:5683");
     let parameters = Register::new("device", 300);
     let built = Endpoint::new(connect, parameters, (security, server), Config::default());
@@ -626,6 +632,26 @@ async fn a_device_without_a_mandatory_object_is_told_which() {
     tokio::spawn(driver.run());
     assert_eq!(endpoint.start().await, Err(ClientError::NoObject(3)));
     assert_eq!(endpoint.bootstrap().await, Err(ClientError::NoObject(3)));
+}
+
+/// LwM2M Core 1.1.1, section 8.
+#[tokio::test]
+async fn a_device_with_several_servers_and_no_access_control_object_is_told_so() {
+    let (mut security, mut server, device, _) = objects(anywhere());
+    for id in [1, 2] {
+        let account = SecurityAccount::server(id, "coap://127.0.0.1", Credentials::None);
+        security.accounts.insert(id, account);
+        let account = ServerObject::new(id, 300).accounts.remove(&0).unwrap();
+        server.accounts.insert(id, account);
+    }
+    let connect = |_: &(Security, ServerObject, Device), _| UdpConnector::new("127.0.0.1:5683");
+    let parameters = Register::new("device", 300);
+    let objects = (security, server, device);
+    let built = Endpoint::new(connect, parameters, objects, Config::default());
+    let (endpoint, driver) = built.unwrap();
+    tokio::spawn(driver.run());
+    let refused = Err(ClientError::NeedsAccessControl);
+    assert_eq!(endpoint.start().await, refused);
 }
 
 #[tokio::test]
@@ -710,8 +736,8 @@ async fn a_push_ends_when_its_server_goes_away_or_the_endpoint_ends() {
     }
     let (stores, mut stored) = mpsc::unbounded_channel();
     let update = FirmwareUpdate::new(Slot(stores));
-    let objects = (accounts.0, accounts.1, accounts.2, update);
-    let connect = |objects: &(Security, _, _, _), instance| {
+    let objects = (accounts.0, accounts.1, accounts.2, update, accounts.3);
+    let connect = |objects: &(Security, _, _, _, _), instance| {
         AccountConnector::new(&objects.0.accounts[&instance])
     };
     let parameters = Register::new("device", 300);
@@ -915,14 +941,8 @@ async fn each_of_two_servers_may_do_what_the_bootstrap_server_and_the_other_let_
     let (_configuration, given) = watch::channel(configuration);
     let (address, _events) = bootstrap_server(given).await;
 
-    let (security, servers, device) = objects(address);
-    let objects = (
-        security,
-        servers,
-        device,
-        AccessControl::default(),
-        Lights::default(),
-    );
+    let (security, servers, device, access) = objects(address);
+    let objects = (security, servers, device, access, Lights::default());
     let (endpoint, driver) = Endpoint::new(
         |objects: &(Security, ServerObject, Device, AccessControl, Lights), instance| {
             AccountConnector::new(&objects.0.accounts[&instance])
@@ -1001,14 +1021,14 @@ async fn a_server_learns_when_to_try_again_what_a_bootstrap_holds_up() {
     let mut server = TestServer::new(true).await;
     // It begins to change something, and does not go on.
     let bootstrap_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let (mut security, mut servers, device) = objects(bootstrap_server.local_addr().unwrap());
+    let (mut security, mut servers, device, mut access) =
+        objects(bootstrap_server.local_addr().unwrap());
     let uri = format!("coap://{}", server.address);
     let account = SecurityAccount::server(1, uri, Credentials::None);
     security.accounts.insert(1, account);
     servers.accounts = ServerObject::new(1, 300).accounts;
     let level = Path::Resource(3311, 0, LEVEL);
     let lights = Lights([(0, 7.into()), (1, 7.into())].into());
-    let mut access = AccessControl::default();
     let mut creates = AccessControlInstance::new(3311, u16::MAX, u16::MAX);
     creates.rights.insert(1, AccessRights::CREATE);
     let owned = AccessControlInstance::new(3311, 0, 1);
