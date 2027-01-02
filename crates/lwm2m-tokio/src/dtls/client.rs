@@ -459,6 +459,10 @@ impl Connector for DtlsConnector {
         self.udp.server_host()
     }
 
+    fn is_secure(&self) -> bool {
+        true
+    }
+
     fn go_on_from(&mut self, earlier: &Self) {
         Self::go_on_from(self, earlier);
     }

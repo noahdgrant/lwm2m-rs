@@ -68,6 +68,16 @@ impl Remote {
     }
 }
 
+impl Remote {
+    /// Whether it is reached over DTLS, which tells the server who the device is.
+    pub(crate) fn is_secure(&self) -> bool {
+        #[cfg(feature = "dtls")]
+        return self.keys.is_some();
+        #[cfg(not(feature = "dtls"))]
+        false
+    }
+}
+
 /// What comes over a link.
 pub(crate) enum Arrived<'a> {
     Datagram(&'a [u8]),

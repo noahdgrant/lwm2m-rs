@@ -128,6 +128,15 @@ pub trait Connector: Send + Sync + 'static {
         None
     }
 
+    /// Whether its connections have a security protocol that tells the server who the device is, such as
+    /// DTLS. By default they do not, and a [`Client`](crate::Client) needs an endpoint name then, unless
+    /// the [`server_uri`](Self::server_uri) is a `coaps` one ([`lwm2m_client::Client::set_secure`]).
+    ///
+    /// A connector that wraps another has to pass this on.
+    fn is_secure(&self) -> bool {
+        false
+    }
+
     /// Takes over what an `earlier` connector of the same account has left for the next connection, such
     /// as a DTLS session to go on with, or which address of the server did not answer. An [`Endpoint`](crate::Endpoint) calls it, as it has a connector
     /// made for each connection. What belongs to another server or to other credentials must not be taken.

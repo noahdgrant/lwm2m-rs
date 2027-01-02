@@ -190,6 +190,8 @@ impl<E: Waits> Waiting<E> {
 
 struct State<O, R> {
     client: lwm2m_client::Client<R>,
+    /// Whether the server is reached over DTLS, once [`Client::run`] was called.
+    is_secure: Option<bool>,
     version: ProtocolVersion,
     objects: O,
     waiting: Waiting<Event>,
@@ -358,6 +360,7 @@ impl<O: Objects, R: Random> Client<O, R> {
         Ok(Self {
             state: RefCell::new(State {
                 client,
+                is_secure: None,
                 version,
                 objects,
                 waiting: Waiting::new(),
@@ -387,13 +390,19 @@ impl<O: Objects, R: Random> Client<O, R> {
     }
 
     /// Says the whole URI of the server, for one with a path or a query: see
-    /// [`lwm2m_client::Client::set_server_uri`].
+    /// [`lwm2m_client::Client::set_server_uri`]. Whether there is security is for the [`Remote`] of
+    /// [`run`](Self::run) to say, whatever the scheme is.
     pub fn set_server_uri(&self, uri: &str) {
-        self.state().client.set_server_uri(uri);
+        let mut state = self.state();
+        state.client.set_server_uri(uri);
+        if let Some(is_secure) = state.is_secure {
+            state.client.set_secure(is_secure);
+        }
     }
 
     /// Runs the client with the server at this address, over CoAP without security, or with a key
-    /// over [DTLS](crate#dtls): see [`Remote`].
+    /// over [DTLS](crate#dtls): see [`Remote`]. Without a key the client registers only with an endpoint
+    /// name ([`lwm2m_client::Client::set_secure`]).
     ///
     /// It never returns, and may be dropped at any time, which stops the client without telling
     /// the server. Run it again to go on, also with another server: a client that was registered
@@ -448,9 +457,13 @@ impl<O: Objects, R: Random> Client<O, R> {
             &mut sent_metadata,
             sent.as_flattened_mut(),
         );
-        link.open(server.into(), self.state().version);
+        let server = server.into();
+        let is_secure = server.is_secure();
+        link.open(server, self.state().version);
         {
             let mut state = self.state();
+            state.is_secure = Some(is_secure);
+            state.client.set_secure(is_secure);
             state.address = None;
             state.last_address = None;
             state.is_connecting = false;

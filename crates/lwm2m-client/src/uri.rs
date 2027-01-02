@@ -91,7 +91,7 @@ impl<'a> ServerUri<'a> {
                 host: host_option,
                 path: segments,
                 query: query.unwrap_or(Some(Vec::new()))?,
-                is_open: false,
+                is_secure: is_secure(scheme),
             },
         })
     }
@@ -123,8 +123,14 @@ pub(crate) struct Destination {
     /// Where the paths of LwM2M, such as `/rd`, are below.
     path: Vec<String>,
     query: Vec<String>,
-    /// Whether it is known that there is no security.
-    is_open: bool,
+    /// Whether a security protocol says who the device is. What nobody has said is not so.
+    is_secure: bool,
+}
+
+/// Whether this is the scheme of a URI over DTLS or TLS.
+fn is_secure(scheme: &str) -> bool {
+    let secure = scheme.get(..5);
+    secure.is_some_and(|secure| secure.eq_ignore_ascii_case("coaps"))
 }
 
 impl Destination {
@@ -132,7 +138,7 @@ impl Destination {
     pub(crate) fn of(uri: &str) -> Self {
         let scheme = uri.split_once("://").map(|(scheme, _)| scheme);
         Self {
-            is_open: scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("coap")),
+            is_secure: scheme.is_some_and(is_secure),
             ..ServerUri::parse(uri).map_or_else(Self::default, |parts| parts.destination)
         }
     }
@@ -140,14 +146,20 @@ impl Destination {
     /// Whether the server can know who the device is. It may leave out its name only when the security
     /// protocol gives the server the same (LwM2M Core 1.1.1, section 7.3.1). LwM2M 1.0 always has it.
     pub(crate) fn knows(&self, name: Option<&str>) -> bool {
-        !self.is_open || name.is_some()
+        self.is_secure || name.is_some()
     }
 
-    pub(crate) fn of_host(host: &str) -> Self {
+    /// The same security, and only this host.
+    pub(crate) fn with_host(&self, host: &str) -> Self {
         Self {
             host: option_for(host),
+            is_secure: self.is_secure,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn set_secure(&mut self, is_secure: bool) {
+        self.is_secure = is_secure;
     }
 
     /// Has a request say which host it is for.

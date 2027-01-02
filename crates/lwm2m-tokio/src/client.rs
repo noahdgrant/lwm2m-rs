@@ -266,6 +266,9 @@ impl<O: Objects> Client<O> {
         } else if let Some(host) = connector.server_host() {
             machine.set_server_host(host);
         }
+        if connector.is_secure() {
+            machine.set_secure(true);
+        }
         let clock = Clock::new();
         let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);

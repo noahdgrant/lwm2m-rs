@@ -372,6 +372,18 @@ impl World {
         self.client_task = None;
     }
 
+    /// Has one that registers with these parameters in place of the client, which does not run yet.
+    pub fn replace_client(&mut self, parameters: Register) {
+        self.stop_client();
+        let objects = (
+            Server::new(1, parameters.lifetime),
+            Light::default(),
+            DeviceObject::default(),
+        );
+        let config = default_client_config();
+        self.client = Rc::new(Client::new(parameters, objects, config, count as Random).unwrap());
+    }
+
     /// Runs the tasks until none was woken.
     pub fn settle(&mut self) {
         for _ in 0..1000 {

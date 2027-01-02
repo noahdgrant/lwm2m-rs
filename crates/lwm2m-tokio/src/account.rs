@@ -370,6 +370,14 @@ impl Connector for AccountConnector {
         Some(&self.1)
     }
 
+    fn is_secure(&self) -> bool {
+        match &self.0 {
+            Kind::Udp(connector) => connector.is_secure(),
+            #[cfg(feature = "dtls")]
+            Kind::Dtls(connector) => connector.is_secure(),
+        }
+    }
+
     fn go_on_from(&mut self, earlier: &Self) {
         match (&mut self.0, &earlier.0) {
             (Kind::Udp(connector), Kind::Udp(earlier)) => connector.go_on_from(earlier),

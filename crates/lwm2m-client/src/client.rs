@@ -1070,7 +1070,7 @@ impl<R: Random> Client<R> {
     /// It is as it stands in the URI, also with percent-encoding. What cannot be the host of a URI
     /// counts as an address.
     pub fn set_server_host(&mut self, host: &str) {
-        self.destination = Destination::of_host(host);
+        self.destination = self.destination.with_host(host);
     }
 
     /// Says the whole URI of the server, such as `coap://leshan.example.com/lwm2m`. The host is as for
@@ -1078,12 +1078,21 @@ impl<R: Random> Client<R> {
     /// Register and a Send, and so `/lwm2m/rd` here (LwM2M Transport 1.1, section 6.4.3), and these
     /// have its query too. The registration is where the server says.
     ///
-    /// When the scheme is `coap` the parameters need an [endpoint name](Register::endpoint):
-    /// [`Failure::NoName`].
+    /// The scheme says whether there is security, as [`set_secure`](Self::set_secure) does: with `coaps`
+    /// there is, and with `coap` there is not.
     ///
     /// What [`ServerUri`](crate::ServerUri) cannot read is as an address without a path.
     pub fn set_server_uri(&mut self, uri: &str) {
         self.destination = Destination::of(uri);
+    }
+
+    /// Says whether the messages go over a security protocol that tells the server who the device is, such
+    /// as DTLS. Until this or [`set_server_uri`](Self::set_server_uri) says so they do not.
+    ///
+    /// Without it the parameters need an [endpoint name](Register::endpoint) (LwM2M Core 1.1.1, section
+    /// 7.3.1), or the client does not register: [`Failure::NoName`].
+    pub fn set_secure(&mut self, is_secure: bool) {
+        self.destination.set_secure(is_secure);
     }
 
     /// The same, whatever objects there are.
@@ -4183,15 +4192,33 @@ mod tests {
     /// LwM2M Core 1.1.1, section 7.3.1.
     #[test]
     fn a_device_without_a_name_registers_only_over_dtls() {
-        for (uri, is_sent) in [("coap://a", false), ("coaps://a", true)] {
+        type Random = fn(&mut [u8]);
+        type Tell = fn(&mut Client<Random>);
+        let tell: [(&str, bool, Tell); 7] = [
+            // Nobody has said that there is security.
+            ("nothing", false, |_| {}),
+            ("host", false, |client| client.set_server_host("a")),
+            ("coap", false, |client| client.set_server_uri("coap://a")),
+            ("coaps", true, |client| client.set_server_uri("coaps://a")),
+            ("secure", true, |client| client.set_secure(true)),
+            ("secure and host", true, |client| {
+                client.set_secure(true);
+                client.set_server_host("a");
+            }),
+            ("not secure", false, |client| {
+                client.set_server_uri("coaps://a");
+                client.set_secure(false);
+            }),
+        ];
+        for (what, is_sent, tell) in tell {
             let mut unnamed = Register::new("dev", 300);
             unnamed.endpoint = None;
-            let random = |_: &mut [u8]| {};
+            let random: Random = |_| {};
             let objects = &mut plain("</1/0>,</3/0>");
             let mut client = Client::new(unnamed, objects, Config::default(), random).unwrap();
-            client.set_server_uri(uri);
+            tell(&mut client);
             client.register(START);
-            assert_eq!(client.poll_transmit(START).is_some(), is_sent, "{uri}");
+            assert_eq!(client.poll_transmit(START).is_some(), is_sent, "{what}");
             let failed = matches!(
                 client.poll_event(),
                 Some(Event::RegisterFailed {
@@ -4199,7 +4226,7 @@ mod tests {
                     ..
                 })
             );
-            assert_eq!(failed, !is_sent, "{uri}");
+            assert_eq!(failed, !is_sent, "{what}");
         }
     }
 

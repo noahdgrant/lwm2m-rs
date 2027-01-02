@@ -856,6 +856,7 @@ mod tests {
             assert_eq!(connector.server_host(), Some(host));
             let uri = format!("coap://{server}");
             assert_eq!(connector.server_uri(), Some(&*uri));
+            assert!(!connector.is_secure());
         }
         let account = |uri: &str| {
             let account = SecurityAccount::server(1, uri, Credentials::None);
@@ -864,6 +865,7 @@ mod tests {
         let account = account("coap://a.example/b");
         assert_eq!(account.server_host(), Some("a.example"));
         assert_eq!(account.server_uri(), Some("coap://a.example/b"));
+        assert!(!account.is_secure());
     }
 
     #[test]

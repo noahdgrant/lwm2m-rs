@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use common::{DEVICE, LIFETIME, Light, Random, SERVER, World, address, count, test_server};
+use common::{DEVICE, LIFETIME, Random, SERVER, World, address, count, test_server};
 use embassy_futures::select::select;
 use embassy_net::{ConfigV4, IpEndpoint, Ipv4Address};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
@@ -86,18 +86,7 @@ fn of_version(version: ProtocolVersion) -> (World, Front) {
 /// The same with a client that registers with these parameters.
 fn registers_with(parameters: Register) -> (World, Front) {
     let mut world = World::new();
-    let objects = (
-        Server::new(1, parameters.lifetime),
-        Light::default(),
-        Device::default(),
-    );
-    let client = Client::new(
-        parameters,
-        objects,
-        default_client_config(),
-        count as Random,
-    );
-    world.client = Rc::new(client.unwrap());
+    world.replace_client(parameters);
     goes_with(world, PreSharedKey::new(IDENTITY, KEY).unwrap())
 }
 
@@ -120,6 +109,26 @@ fn registered() -> (World, Front) {
     world.client.register();
     assert_eq!(world.until_event(1), Event::Registered);
     (world, front)
+}
+
+/// LwM2M Core 1.1.1, section 7.3.1. This server goes by names alone, and so refuses it.
+#[test]
+fn a_device_with_a_key_registers_without_a_name() {
+    for uri in [None, Some("coap://a")] {
+        let mut parameters = Register::new("device", LIFETIME);
+        parameters.endpoint = None;
+        let (mut world, _front) = registers_with(parameters);
+        world.settle();
+        if let Some(uri) = uri {
+            world.client.set_server_uri(uri);
+        }
+        world.client.register();
+        let event = world.until_event(1);
+        let Event::RegisterFailed { failure, .. } = &event else {
+            panic!("{event:?}");
+        };
+        assert!(matches!(failure, Failure::Refused { .. }), "{failure:?}");
+    }
 }
 
 /// How long a registration lasts whose Update does not come by itself in these tests.
