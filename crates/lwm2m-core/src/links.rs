@@ -19,6 +19,10 @@ use crate::{
     path::Path,
 };
 
+mod grammar;
+
+use grammar::Form;
+
 /// What marks the link of the path the objects are under (LwM2M Transport 1.1, section 6.4.1).
 const RESOURCE_TYPE: &str = "oma.lwm2m";
 
@@ -434,70 +438,6 @@ impl<'a> Link<'a> {
     }
 }
 
-/// Whether a target is a URI or a reference (RFC 3986). One may have characters beyond ASCII, as the
-/// percent-encoding is decoded (RFC 6690, section 2).
-fn is_reference(target: &str) -> bool {
-    let is_allowed = |c: char| match c {
-        ' ' | '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' => false,
-        _ => !c.is_control(),
-    };
-    let mut encoded = target.split('%').skip(1);
-    target.chars().all(is_allowed)
-        && encoded.all(|rest| {
-            let code = rest.get(..2).unwrap_or_default();
-            code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
-}
-
-/// How the value of an attribute is there.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Form {
-    None,
-    Token,
-    Quoted,
-}
-
-/// Whether the grammar has an attribute of this name with this value (RFC 6690, section 2).
-fn is_parameter(name: &str, form: Form, value: &str) -> bool {
-    // `parmname`, which one with a language has an asterisk after (RFC 5987, section 3.2.1).
-    let is_name = |c: char| c.is_ascii_alphanumeric() || "!#$&+-.^_`|~".contains(c);
-    let is_token = |c: char| c.is_ascii_graphic() && !"\",;\\".contains(c);
-    // A reg-rel-type, or a URI.
-    let is_relation = |text: &str| {
-        let is_known = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-".contains(c);
-        text.starts_with(|c: char| c.is_ascii_lowercase()) && text.chars().all(is_known)
-            || text.contains(':') && is_reference(text)
-    };
-    let bare = name.strip_suffix('*').unwrap_or(name);
-    if bare.is_empty() || !bare.chars().all(is_name) {
-        return false;
-    }
-    if form == Form::Token && (value.is_empty() || !value.chars().all(is_token)) {
-        return false;
-    }
-    match name {
-        "rel" | "rev" | "rt" | "if" if form == Form::Quoted => {
-            let mut types = value.split(' ').filter(|text| !text.is_empty());
-            !value.is_empty()
-                && !value.starts_with(' ')
-                && !value.ends_with(' ')
-                && types.all(is_relation)
-        }
-        "rel" | "rev" | "rt" | "if" => form == Form::Token && is_relation(value),
-        "anchor" => form == Form::Quoted && is_reference(value),
-        "title" => form == Form::Quoted,
-        "type" => form != Form::None && value.contains('/'),
-        "sz" => {
-            form == Form::Token
-                && value.bytes().all(|byte| byte.is_ascii_digit())
-                && (value == "0" || !value.starts_with('0'))
-        }
-        "href" => false,
-        "hreflang" | "media" => form != Form::None,
-        _ => !name.ends_with('*') || form == Form::Token,
-    }
-}
-
 /// A value without the backslashes that only a quoted one has.
 fn unescape(value: &str) -> Cow<'_, str> {
     if !value.contains('\\') {
@@ -559,7 +499,7 @@ impl<'a> Scanner<'a> {
         self.expect('<')?;
         let target = self.until(|c| c == '>');
         self.expect('>')?;
-        if self.1 && !is_reference(target) {
+        if self.1 && !grammar::is_reference(target) {
             return Err(ParseLinksError::Format);
         }
         let start = self.0;
@@ -591,7 +531,7 @@ impl<'a> Scanner<'a> {
             Some(quoted) if quoted.starts_with('"') => Form::Quoted,
             Some(_) => Form::Token,
         };
-        if self.1 && !is_parameter(name, form, value) {
+        if self.1 && !grammar::is_parameter(name, form, value) {
             return Err(ParseLinksError::Format);
         }
         Ok(Some((name, value)))
@@ -848,6 +788,8 @@ mod tests {
             "<coap://a.example/b?c=d#e>;rel=next,<>;rt=\"oma.lwm2m  core.s\"",
             "</a%2Fb>;obs;sz=0;ct=\"0 60\";title=\"one, \\\"two\\\"\";if=urn:a:b",
             "</\u{e4}>;anchor=\"/b\";type=text/plain;title*=UTF-8''x;media=all;sz=12",
+            "</a>;title=\"\u{e4}\ta\r\n b\\\0\";hreflang=de-CH;x*=iso-8859-1'en'%E4b",
+            "<http://[2001:db8::1]:80/a>;rel=\"next coap://a.example/b\"",
         ] {
             assert!(is_strict(text), "{text}");
         }
@@ -874,6 +816,28 @@ mod tests {
             "</a>;type=text",
             "</a>;href=/b",
             "</a>;media",
+            "</a[0]>",
+            "<a#b#c>",
+            "<1:b>",
+            "<http://[zz]/>",
+            "</a>;anchor=\"/b[0]\"",
+            "</a>;rel=1:b",
+            "</a>;title=\"\0\"",
+            "</a>;title=\"\u{7f}\"",
+            "</a>;title=\"\\\u{e4}\"",
+            "</a>;title=\"a\r\nb\"",
+            "</a>;x=\"\n\"",
+            "</a>;title*=x",
+            "</a>;title*=UTF-8'x",
+            "</a>;title*=''x",
+            "</a>;title*=UTF-8'1'x",
+            "</a>;title*=UTF-8''%2",
+            "</a>;title*=UTF-8''a'b",
+            "</a>;x*=y",
+            "</a>;type=a/b/c",
+            "</a>;type=/b",
+            "</a>;hreflang=\"en\"",
+            "</a>;hreflang=e",
         ] {
             assert!(!is_strict(text), "{text}");
         }
