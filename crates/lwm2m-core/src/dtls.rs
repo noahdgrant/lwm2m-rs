@@ -1,7 +1,13 @@
 //! The little of a DTLS 1.2 datagram that has to be read before a session gets it, and the name that a
 //! client asks its server for. The sessions themselves are not here.
 
+#[cfg(feature = "raw-public-keys")]
+mod identifier;
+
 use core::{fmt, net::IpAddr, time::Duration};
+
+#[cfg(feature = "raw-public-keys")]
+pub use identifier::{NoPublicKeyIdentifier, PublicKeyIdentifier};
 
 /// The content type of handshake messages (RFC 5246, section 6.2.1).
 pub const HANDSHAKE: u8 = 22;

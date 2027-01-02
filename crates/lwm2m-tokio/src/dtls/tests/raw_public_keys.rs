@@ -4,6 +4,8 @@ use std::io;
 
 use dtls::{Credentials, Dtls, DtlsCertificate, PeerRejected, PeerVerifier, SecurityError};
 
+use lwm2m_core::{dtls::PublicKeyIdentifier, registration::ProtocolVersion};
+
 use super::{super::session::io_error, *};
 use crate::keys::{SIGNS_CERTIFICATES, Template};
 
@@ -99,6 +101,37 @@ fn a_client_and_a_server_talk_with_raw_public_keys() {
         assert_eq!(peer.identity(), DtlsIdentity::RawPublicKey(&keys.public()));
         assert_eq!(peer.endpoint(), Some(name));
         assert!(works(&mut server, &mut device, &peer, now));
+    }
+}
+
+/// RFC 7252, section 9.1.3.2.1.
+#[test]
+fn a_client_and_a_server_can_know_each_other_by_the_identifiers_of_their_keys() {
+    let now = Instant::now();
+    let identifier = |keys: &Keys| PublicKeyIdentifier::sha_256_120(&keys.public());
+    let server = || {
+        let known = identifier(&DEVICE);
+        let credentials = DtlsCredentials::new().with_raw_public_keys(pair(&SERVER), move |key| {
+            (PublicKeyIdentifier::sha_256_120(key) == known).then(|| "device".to_owned())
+        });
+        Sessions::new(DtlsConfig::default(), credentials, now)
+    };
+    let device = |own, of| {
+        let connector = DtlsConnector::with_public_key_identifier("192.0.2.9:5684", pair(own), of);
+        Device::start(
+            HERE,
+            &connector.unwrap().setup(ProtocolVersion::V1_1, None),
+            now,
+        )
+    };
+    let mut right = device(&DEVICE, identifier(&SERVER));
+    let mut one = server();
+    let peer = connect(&mut one, &mut right, now);
+    assert_eq!(peer.endpoint(), Some("device"));
+    for (own, of) in [(&OTHER, &SERVER), (&DEVICE, &OTHER)] {
+        let mut wrong = device(own, identifier(of));
+        exchange(&mut server(), &mut wrong, now);
+        assert!(!wrong.connected);
     }
 }
 

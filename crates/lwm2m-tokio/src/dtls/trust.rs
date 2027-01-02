@@ -12,6 +12,7 @@ use std::{
 use dtls::{PeerRejected, PeerVerifier};
 use lwm2m_core::{
     bootstrap::{CertificateUsage, Matching},
+    dtls::PublicKeyIdentifier,
     registration::ProtocolVersion,
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -251,6 +252,8 @@ pub enum Stored {
     PublicKey(RawPublicKey),
     /// Of the certificate or of its SubjectPublicKeyInfo, which nobody says.
     Hash(Matching, Vec<u8>),
+    /// Of a raw public key.
+    Identifier(PublicKeyIdentifier),
 }
 
 impl Stored {
@@ -284,7 +287,7 @@ impl Stored {
     fn is_certificate(&self, certificate: &Certificate) -> bool {
         match self {
             Self::Certificate(known) => known == certificate,
-            Self::PublicKey(_) => false,
+            Self::PublicKey(_) | Self::Identifier(_) => false,
             Self::Hash(matching, known) => hash(*matching, certificate.as_der()) == *known,
         }
     }
@@ -295,6 +298,7 @@ impl Stored {
             Self::Certificate(_) => false,
             Self::PublicKey(known) => known.as_der() == key,
             Self::Hash(matching, known) => hash(*matching, key) == *known,
+            Self::Identifier(known) => known.is_of(key),
         }
     }
 }
@@ -547,7 +551,7 @@ impl Verifier {
                     Stored::PublicKey(key) => vec![Anchor::PublicKey(key.as_der())],
                     // A server that is known by a hash has to show the authority (RFC 7671, section
                     // 5.2.2).
-                    Stored::Hash(..) => {
+                    Stored::Hash(..) | Stored::Identifier(_) => {
                         let known = shown.others.iter().filter(|other| stored.is_of(other));
                         known.map(Anchor::Authority).collect()
                     }

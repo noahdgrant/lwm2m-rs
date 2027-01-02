@@ -27,6 +27,7 @@ dtls = [
   "dep:x509-cert",
   "dep:zeroize",
   "lwm2m-client/certificates",
+  "lwm2m-core/raw-public-keys",
 ]
 # The cipher suites with CBC, which are weaker, and which LwM2M asks of a server. It uses them only
 # with a client that has no other, and offers them last to a device that it connects to.

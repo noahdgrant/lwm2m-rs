@@ -78,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `AnyNameFromAnywhere` in its place takes any name from anyone, and a bootstrap server then gives anyone the keys of that device. It is for tests, and for networks that authenticate nobody.
 
-With raw public keys the client is a `DtlsConnector::with_raw_public_key`, which has a key pair of its own and the public key of its server. The server is a `DtlsServer::bind_with_credentials`: the application says which endpoint a public key belongs to. It can take every kind of credentials on one port. The keys are in DER, as the Security object has them, and of the curve P-256 or P-384:
+With raw public keys the client is a `DtlsConnector::with_raw_public_key`, which has a key pair of its own and the public key of its server. The server is a `DtlsServer::bind_with_credentials`: the application says which endpoint a public key belongs to. It can take every kind of credentials on one port. Each side can also know the other by the identifier of its key, which is short enough for a barcode: `PublicKeyIdentifier`. The keys are in DER, as the Security object has them, and of the curve P-256 or P-384:
 
 ```sh
 openssl ecparam -name prime256v1 -genkey -noout -out key.pem

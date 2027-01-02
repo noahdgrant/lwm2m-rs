@@ -125,7 +125,7 @@ impl DtlsCredentials {
     ///
     /// `endpoints` gives the endpoint name of the client with this public key, a
     /// SubjectPublicKeyInfo in DER, and `None` for a key that is not known, which is refused. Look
-    /// for the whole key, and not for a part of it. A key has two forms, with a compressed point and
+    /// for the whole key or for its [identifier](crate::PublicKeyIdentifier), and not for a part of it. A key has two forms, with a compressed point and
     /// with an uncompressed one, as LwM2M devices have it (RFC 7925, section 4.4). They are not the
     /// same bytes, and so two keys here and two [identities](DtlsIdentity). The name is the only one that the client can
     /// register under, unless the application has an [`Access`](lwm2m_server::Access) of its own

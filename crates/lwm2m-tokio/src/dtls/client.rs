@@ -7,7 +7,10 @@ use std::{
 
 use dtls::{CachedCertificate, Error, PeerRejected, ReceivedAlert, crypto::Dtls12CipherSuite};
 use lwm2m_core::{
-    dtls::{FATAL, HandshakeParams, MaxFragmentLength, fails_handshake, name_to_ask_for},
+    dtls::{
+        FATAL, HandshakeParams, MaxFragmentLength, PublicKeyIdentifier, fails_handshake,
+        name_to_ask_for,
+    },
     registration::ProtocolVersion,
 };
 use tokio::time::{Instant, sleep_until};
@@ -113,6 +116,16 @@ impl DtlsConnector {
         server_public_key: RawPublicKey,
     ) -> Result<Self, DtlsError> {
         Self::with_stored_public_key(server, own, Stored::PublicKey(server_public_key))
+    }
+
+    /// The same when the client knows the server by the identifier of its public key (RFC 7252, section
+    /// 9.1.3.2.1).
+    pub fn with_public_key_identifier(
+        server: &str,
+        own: RawKeyPair,
+        server_public_key: PublicKeyIdentifier,
+    ) -> Result<Self, DtlsError> {
+        Self::with_stored_public_key(server, own, Stored::Identifier(server_public_key))
     }
 
     /// The same when only a hash of the server's public key may be known.
