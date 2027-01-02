@@ -2817,12 +2817,15 @@ fn queue_mode_of_1_0_that_the_server_object_does_not_have_is_an_error() {
 
 #[test]
 fn the_server_triggers_an_update() {
-    let mut peer = Peer::new(objects());
-    assert_eq!(peer.execute("/1/0/8", ""), "2.04");
-    let update = peer.sent().unwrap();
-    assert_eq!(options(&update, CoapOption::UriPath), ["rd"]);
-    assert!(update.get_option(CoapOption::UriQuery).is_none());
-    assert!(update.payload.is_empty());
+    // The argument names a binding, and another than UDP is not there (section 6.2.1.2).
+    for argument in ["", "0='U'", "0='T'"] {
+        let mut peer = Peer::new(objects());
+        assert_eq!(peer.execute("/1/0/8", argument), "2.04");
+        let update = peer.sent().unwrap();
+        assert_eq!(options(&update, CoapOption::UriPath), ["rd"]);
+        assert!(update.get_option(CoapOption::UriQuery).is_none());
+        assert!(update.payload.is_empty());
+    }
 }
 
 /// Has the server trigger an Update with a request that is not confirmable, and takes its answer.
