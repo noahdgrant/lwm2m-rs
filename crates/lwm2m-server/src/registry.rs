@@ -118,8 +118,11 @@ pub struct Registration<A> {
 pub(crate) struct Protocols(u8);
 
 impl Protocols {
-    /// The resource.
-    pub const PATH: Path = Path::Resource(5, 0, 8);
+    const INSTANCE: Path = Path::Instance(5, 0);
+    const PATH: Path = Path::Resource(5, 0, 8);
+
+    /// What a device has that says nothing: CoAP "is the default setting".
+    const DEFAULT: Self = Self(1);
 
     /// The scheme of each, by its number.
     const SCHEMES: [&str; 6] = ["coap", "coaps", "http", "https", "coap+tcp", "coaps+tcp"];
@@ -127,25 +130,40 @@ impl Protocols {
     /// For a number that is not one of those.
     const OTHER: u8 = 1 << 7;
 
-    /// Those in the answer to a request for this path, if it is for the whole resource, and has it.
-    pub fn of(path: Path, nodes: &[Node]) -> Option<Self> {
-        // With no instances it is what is there by default.
-        const NONE: u8 = 1;
+    /// The one of these paths that the whole resource is at, if one is. That of an instance of it alone does
+    /// not say what the others are.
+    pub fn asked(paths: &[Path]) -> Option<Path> {
+        let mut paths = paths.iter().copied();
+        paths.find(|path| path.contains(&Self::PATH))
+    }
 
-        if path == Path::Root || !path.contains(&Self::PATH) {
-            return None;
+    /// Those in the answer to a request for this path. One that leaves the resource out says that the device
+    /// does not have it, if it has the instance.
+    pub fn answered(path: Path, nodes: &[Node]) -> Option<Self> {
+        let is_in = |path: Path| nodes.iter().any(|node| path.contains(&node.path));
+        if is_in(Self::PATH) {
+            return Self::said(nodes);
         }
+        (Self::INSTANCE.contains(&path) || is_in(Self::INSTANCE)).then_some(Self::DEFAULT)
+    }
+
+    /// Those when a request for this path is answered with 4.04.
+    pub fn not_found(path: Path) -> Option<Self> {
+        (path == Self::PATH).then_some(Self::DEFAULT)
+    }
+
+    /// Those in values that the device gives, if it gives the resource.
+    pub fn said(nodes: &[Node]) -> Option<Self> {
         let bits = (nodes.iter())
             .filter(|node| Self::PATH.contains(&node.path))
             .map(|node| match node.value {
-                Value::Empty => Some(NONE),
+                // With no instances it is what is there by default.
+                Value::Empty => Some(Self::DEFAULT.0),
                 Value::Integer(number @ 0..=5) => Some(1 << number),
                 Value::Integer(_) => Some(Self::OTHER),
                 _ => None,
             });
-        let all = bits.reduce(|all, bit| Some(all? | bit?));
-        let all = all.unwrap_or((path == Self::PATH).then_some(NONE));
-        all.map(Self)
+        bits.reduce(|all, bit| Some(all? | bit?))?.map(Self)
     }
 
     /// Whether the device may fetch this. Only one of a protocol that it is known not to have is not.

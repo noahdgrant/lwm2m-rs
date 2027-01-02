@@ -125,6 +125,29 @@ fn a_notification_says_which_protocols_the_device_has_for_a_package() {
     assert!(server.send(&id, &write, START).is_ok());
 }
 
+/// LwM2M Core 1.1.1, appendix E.6.
+#[test]
+fn a_device_can_send_which_protocols_it_has_for_a_package() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let uri = Path::Resource(5, 0, 1);
+    let write = |uri_of: &str| {
+        let value = Value::String(uri_of.into());
+        Request::write(uri, [Node::new(uri, value)])
+    };
+    // Another value of the object says nothing of it.
+    let state = br#"[{"n":"/5/0/3","v":0}]"#;
+    assert_eq!(send(&mut server, &mut device, 110, state), "2.04");
+    let given = br#"[{"n":"/5/0/8/0","v":0}]"#;
+    assert!(server.send(&id, &write("https://a/b"), START).is_ok());
+    let asked = device.asked(&mut server, START);
+    let changed = response(ResponseType::Changed);
+    device.respond(&mut server, &asked, changed, START);
+    assert_eq!(send(&mut server, &mut device, 110, given), "2.04");
+    let refused = server.send(&id, &write("https://a/b"), START);
+    assert_eq!(refused, Err(RequestError::Protocol));
+    assert!(server.send(&id, &write("coap://a/b"), START).is_ok());
+}
+
 #[test]
 fn a_device_is_observed_until_the_application_stops() {
     let (mut server, mut device, id, observation, request) = observed();

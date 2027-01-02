@@ -1061,7 +1061,10 @@ fn read_answer(
         // Every client has something.
         Step::Discover(Path::Root) => (false, Expected::Links),
         Step::Discover(_) => (code == StatusCode::NOT_FOUND, Expected::Links),
-        Step::Read(path) => (code == StatusCode::NOT_FOUND, Expected::Nodes(path, None)),
+        Step::Read(path) => (
+            code == StatusCode::NOT_FOUND,
+            Expected::Nodes(path, None, None),
+        ),
         // Clients answer 4.00 when there is nothing to delete, the only code there is for a
         // failure of it (LwM2M Transport 1.1, table 6.4.2.-1). What it leaves shows at the
         // Bootstrap-Finish.

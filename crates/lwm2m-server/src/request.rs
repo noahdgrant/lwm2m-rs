@@ -17,7 +17,7 @@ use lwm2m_core::{
     status::{StatusCode, max_age, retry_after},
 };
 
-use crate::{ObservationId, Registration};
+use crate::{ObservationId, Registration, registry::Protocols};
 
 /// The CoAP Content-Format number of CoRE Link Format.
 pub(crate) const LINK_FORMAT: u16 = 40;
@@ -255,7 +255,10 @@ impl Request {
                 if let Some(format) = self.format {
                     set_number(&mut packet, CoapOption::Accept, format.content_format());
                 }
-                Ok((packet, Expected::Nodes(*path, self.format)))
+                Ok((
+                    packet,
+                    Expected::Nodes(*path, self.format, Protocols::asked(&[*path])),
+                ))
             }
             Operation::Discover(path) => {
                 not_root(path)?;
@@ -357,7 +360,10 @@ impl Request {
                 let number = format.content_format();
                 set_number(&mut packet, CoapOption::ContentFormat, number);
                 set_number(&mut packet, CoapOption::Accept, number);
-                Ok((packet, Expected::Nodes(Path::Root, Some(format))))
+                Ok((
+                    packet,
+                    Expected::Nodes(Path::Root, Some(format), Protocols::asked(paths)),
+                ))
             }
             Operation::WriteComposite(nodes) => {
                 if nodes.is_empty() {
@@ -770,8 +776,9 @@ pub(crate) fn diagnostic(response: &Packet) -> String {
 /// What the answer to a request is when it succeeds.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Expected {
-    /// Those at a path, in the format that was asked for, if one was.
-    Nodes(Path, Option<DataFormat>),
+    /// Those at a path, in the format that was asked for, if one was. Last is the path in the request that
+    /// has the [`Protocols`] of the device, if one has them.
+    Nodes(Path, Option<DataFormat>, Option<Path>),
     Links,
     /// An instance of this object.
     Created(u16),
@@ -831,7 +838,7 @@ impl Expected {
         let format = packet.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
         let format = format.and_then(Result::ok).map(|format| format.0);
         let content = match self {
-            Self::Nodes(path, asked) => {
+            Self::Nodes(path, asked, _) => {
                 let known = match format {
                     Some(number) => DataFormat::from_content_format(number),
                     None => asked,

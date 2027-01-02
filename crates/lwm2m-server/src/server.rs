@@ -21,6 +21,7 @@ use lwm2m_core::{
     path::Path,
     random::Random,
     registration::{ParameterError, REGISTER_PATH, Register, Update},
+    status::StatusCode,
 };
 
 use crate::{
@@ -1658,6 +1659,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
         let id = registration.id;
         if !is_all_ignored {
+            if let Some(protocols) = Protocols::said(&nodes) {
+                self.registry.set_protocols(&id, protocols);
+            }
             self.events.push_back(Event::Sent { id, nodes });
         }
         self.heard(&id, now, now);
@@ -1978,14 +1982,17 @@ fn not_observed<A>(id: ObservationId, again: bool, error: RequestError) -> Event
 /// What an answer says of how the device can fetch a firmware package, if it is to a request for all of
 /// that.
 fn protocols(expected: Expected, answer: &Result<Answer, RequestError>) -> Option<Protocols> {
-    match (expected, answer) {
-        (
-            Expected::Nodes(path, _),
-            Ok(Answer {
-                content: Content::Nodes(nodes),
-                ..
-            }),
-        ) => Protocols::of(path, nodes),
+    let Expected::Nodes(_, _, Some(path)) = expected else {
+        return None;
+    };
+    match answer {
+        Ok(Answer {
+            content: Content::Nodes(nodes),
+            ..
+        }) => Protocols::answered(path, nodes),
+        Err(RequestError::Refused { code, .. }) if *code == StatusCode::NOT_FOUND => {
+            Protocols::not_found(path)
+        }
         _ => None,
     }
 }

@@ -1790,11 +1790,43 @@ fn a_package_uri_has_no_protocol_that_the_device_is_known_not_to_have() {
         // One that is not known is ignored, but is there.
         (SUPPORT, r#"[{"n":"/5/0/8/0","v":9}]"#, false, false, true),
         (SUPPORT, "[]", false, true, false),
+        (
+            "/3/0 /5/0/8",
+            r#"[{"n":"/5/0/8/0","v":3}]"#,
+            true,
+            false,
+            false,
+        ),
+        // Of a composite read too one instance alone does not say what the others are.
+        (
+            "/3/0 /5/0/8/0",
+            r#"[{"n":"/5/0/8/0","v":0}]"#,
+            true,
+            false,
+            false,
+        ),
+        ("/3/0 /5", r#"[{"n":"/5/0/3","v":0}]"#, false, true, false),
+        // An object without the instance says nothing of it.
+        (SUPPORT, r#"[{"n":"/5/0/8/0","v":3}]"#, true, false, false),
+        ("/5", "[]", true, false, false),
+        // CoAP "is the default setting", also when the device does not have the resource.
+        ("/5/0", r#"[{"n":"/5/0/3","v":0}]"#, false, true, false),
+        (SUPPORT, r#"[{"n":"/5/0/8/0","v":3}]"#, true, false, false),
+        ("/5/0", "4.04", true, false, false),
+        (SUPPORT, "4.04", false, true, false),
     ] {
-        let read = Request::read(read.parse().unwrap());
+        let paths: Vec<Path> = read.split(' ').map(|path| path.parse().unwrap()).collect();
+        let read = match paths[..] {
+            [path] => Request::read(path),
+            _ => Request::read_composite(paths),
+        };
         server.send(&id, &read, START).unwrap();
         let asked = device.asked(&mut server, START);
-        device.respond(&mut server, &asked, content(110, answer), START);
+        let response = match answer {
+            "4.04" => response(ResponseType::NotFound),
+            _ => content(110, answer),
+        };
+        device.respond(&mut server, &asked, response, START);
         events(&mut server);
         for (uri, expected) in [
             ("HTTPS://a/b", https),
