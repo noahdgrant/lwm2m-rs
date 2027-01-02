@@ -258,6 +258,22 @@ mod tests {
         assert_eq!(transfers.poll_timeout(), None);
     }
 
+    /// RFC 7959, section 2.9.3.
+    #[test]
+    fn a_request_in_pieces_that_there_is_no_room_for_is_told_what_size_there_is() {
+        let params = Params {
+            max_transfers: 0,
+            ..Params::default()
+        };
+        let mut transfers = Transfers::new(params, 1);
+        receive(&mut transfers, &block(1, 0, true, BlockSize::B32), NOW);
+        assert_eq!(transfers.poll_event(), None);
+        let answer = sent(&mut transfers);
+        assert_eq!(answer.header.get_code(), "4.13");
+        let size = answer.get_first_option(CoapOption::Size1);
+        assert_eq!(size, Some(&vec![4, 0]));
+    }
+
     #[test]
     fn a_response_other_than_continue_is_the_final_one() {
         let codes = [
