@@ -229,7 +229,8 @@ impl DtlsConnector {
     /// For a client of LwM2M 1.0 the certificate always has to have that name, also when it is
     /// known in full: see [`connect`](Connector::connect).
     ///
-    /// It is [`DtlsError::TooManyAuthorities`] when `own` has more than can be sent.
+    /// It is [`DtlsError::TooManyAuthorities`] when `own` has more than can be sent, and
+    /// [`DtlsError::AuthoritiesOrder`] when they are not in order.
     pub fn with_certificate(
         server: &str,
         own: CertificateKeyPair,

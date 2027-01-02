@@ -1248,15 +1248,31 @@ fn both_sides_show_the_certificates_of_several_authorities_in_their_order() {
     assert_eq!(shown(&up), of_device);
 }
 
+async fn bind(own: CertificateKeyPair) -> io::Result<DtlsServer> {
+    let credentials =
+        pre_shared_keys().with_certificate_authorities(own, checks(), |_| Some("d".into()));
+    DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default()).await
+}
+
+fn connector(own: CertificateKeyPair) -> Result<DtlsConnector, DtlsError> {
+    DtlsConnector::with_certificate("example.com:5684", own, signed_by_root())
+}
+
+/// RFC 5246, section 7.4.2. Otherwise only the handshakes would fail.
+#[tokio::test]
+async fn authorities_that_are_not_in_order_are_refused_at_once() {
+    let (own, of_device) = with_authorities(&device(), &DEVICE, 2);
+    assert!(connector(own.clone()).is_ok());
+    let turned = [&of_device[2], &of_device[1]].map(|der| certificate(der.clone()));
+    let turned = own.with_authorities(turned);
+    let error = connector(turned.clone()).err().unwrap();
+    assert_eq!(error, DtlsError::AuthoritiesOrder);
+    let error = bind(turned).await.err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
 #[tokio::test]
 async fn more_authorities_than_can_be_shown_are_refused_at_once() {
-    let bind = |own: CertificateKeyPair| {
-        let credentials =
-            pre_shared_keys().with_certificate_authorities(own, checks(), |_| Some("d".into()));
-        DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default())
-    };
-    let connector =
-        |own| DtlsConnector::with_certificate("example.com:5684", own, signed_by_root());
     let start = |own| {
         let verifier = signed_by_root().verifier("example.com").unwrap();
         Session::client(

@@ -46,6 +46,8 @@ impl Relay {
                 let way = *ways.borrow();
                 let to_server = match known.get(&from) {
                     Some(there) => Arc::clone(there),
+                    // The end of a handshake that the relay has refused (RFC 5246, section 7.2.1).
+                    None if datagram[0] == ALERT => continue,
                     None => {
                         let has_hash = extensions(datagram).contains_key(&CACHED_INFO);
                         if way == Way::RefusesHash && has_hash {

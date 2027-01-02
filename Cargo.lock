@@ -370,7 +370,7 @@ dependencies = [
 [[package]]
 name = "dtls-rs"
 version = "0.1.0"
-source = "git+https://github.com/noahdgrant/dtls-rs?rev=5d5b578ae3d033fda83e85e99f8bf60f674ea50d#5d5b578ae3d033fda83e85e99f8bf60f674ea50d"
+source = "git+https://github.com/noahdgrant/dtls-rs?rev=d75eb3a1961df8d76ab6ad915a696629409f5d44#d75eb3a1961df8d76ab6ad915a696629409f5d44"
 dependencies = [
  "aes",
  "aes-gcm",

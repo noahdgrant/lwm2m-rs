@@ -290,9 +290,9 @@ impl Session {
         })
     }
 
-    /// Gives what tells the server that this is the end. Before it is connected that is nothing.
+    /// Gives what tells the server that this is the end, also of a handshake (RFC 5246, section 7.2.1).
     pub fn close(mut self: Box<Self>, buffer: &mut [u8], said: impl FnMut(Said<'_>)) {
-        if self.is_connected && self.dtls.close().is_ok() {
+        if self.dtls.close().is_ok() {
             let _ = self.poll(buffer, said);
         }
     }
@@ -451,6 +451,22 @@ mod tests {
         }
         poll(&mut server);
         (device, server, longest)
+    }
+
+    /// RFC 5246, section 7.2.1.
+    #[test]
+    fn a_server_is_told_that_the_device_gives_up_a_handshake() {
+        let now = Duration::from_secs(1);
+        let key = PreSharedKey::new("device", [7; 16]).unwrap();
+        let setup = configure(key.into(), ProtocolVersion::V1_1).unwrap();
+        let mut device = Session::new(setup, |it| it.fill(1), None, now).unwrap();
+        let mut buffer = vec![0; 2_000];
+        device.handle_timeout(&mut buffer, now, |_| {}).unwrap();
+        let mut sent = Vec::new();
+        device.close(&mut buffer, |said| note(&mut sent, said));
+        assert_eq!(sent.len(), 1);
+        // A warning with close_notify, in the clear.
+        assert_eq!((sent[0][0], &sent[0][13..]), (21, &[1, 0][..]));
     }
 
     /// RFC 7925, section 7, and RFC 5077: for a server that has no room to keep a session.

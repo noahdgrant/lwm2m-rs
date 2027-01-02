@@ -324,7 +324,7 @@ impl DtlsServer {
     ///
     /// It is an error of the kind [`InvalidInput`](io::ErrorKind::InvalidInput) when the server's
     /// certificate has more of authorities [with it](crate::CertificateKeyPair::with_authorities) than
-    /// can be sent.
+    /// can be sent, or has them in another order.
     ///
     /// # Panics
     ///

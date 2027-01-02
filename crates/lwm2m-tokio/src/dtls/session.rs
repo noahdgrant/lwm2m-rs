@@ -545,7 +545,7 @@ impl Session {
         }
     }
 
-    /// Ends the session, and gives what tells the peer. Before it is connected that is nothing.
+    /// Ends the session, or its handshake, and gives what tells the peer (RFC 5246, section 7.2.1).
     pub fn close(&mut self) -> Vec<Vec<u8>> {
         self.dtls
             .close()
@@ -608,6 +608,8 @@ pub fn io_error(error: Error) -> io::Error {
             error @ (CertificateError::NoCredentials
             | CertificateError::PrivateKeyMismatch
             | CertificateError::CompressedPublicKey
+            | CertificateError::OwnChainNotInOrder(_)
+            | CertificateError::OwnCertificateNotVersion3(_)
             | CertificateError::KeyUsageForbidsSigning),
         ) => io::Error::new(
             io::ErrorKind::InvalidInput,

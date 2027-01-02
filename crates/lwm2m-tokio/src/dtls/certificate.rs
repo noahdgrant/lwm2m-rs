@@ -1,7 +1,8 @@
 //! Certificates of X.509 (RFC 5280).
 
-use std::fmt;
+use std::{fmt, sync::Arc, time::Instant};
 
+use dtls::{CertificateError, Config, Dtls, DtlsCertificate};
 use x509_cert::{
     certificate::Version,
     der::{Decode, Encode, Error},
@@ -136,13 +137,13 @@ impl CertificateKeyPair {
 
     /// Also shows these certificates: first that of who signed this one, then that of who signed
     /// that, and so on. The last, which the other side has to know, can be left out (RFC 5246,
-    /// section 7.4.2).
+    /// section 7.4.2). In another order
+    /// [`DtlsConnector::with_certificate`](crate::DtlsConnector::with_certificate) and
+    /// [`DtlsServer::bind_with_credentials`](crate::DtlsServer::bind_with_credentials) fail.
     ///
     /// All of them are sent in each handshake. They should have 4,000 bytes at most, and be no more
     /// than three, as many peers take no more. Ours take [`Certificate`]s of authorities of P-256 and
-    /// P-384 only. No more than 31 can be sent: with more,
-    /// [`DtlsConnector::with_certificate`](crate::DtlsConnector::with_certificate) and
-    /// [`DtlsServer::bind_with_credentials`](crate::DtlsServer::bind_with_credentials) fail.
+    /// P-384 only. No more than 31 can be sent: with more, the two fail too.
     pub fn with_authorities(self, authorities: impl IntoIterator<Item = Certificate>) -> Self {
         Self {
             authorities: authorities.into_iter().collect(),
@@ -150,12 +151,28 @@ impl CertificateKeyPair {
         }
     }
 
-    /// Whether all of it can be sent.
+    /// Whether all of it can be sent, and is in order.
     pub(super) fn check(&self) -> Result<(), DtlsError> {
         if self.authorities.len() > MAX_AUTHORITIES {
             return Err(DtlsError::TooManyAuthorities);
         }
-        Ok(())
+        if self.authorities.is_empty() {
+            return Ok(());
+        }
+        // The library knows when two names are the same (RFC 5280, section 7.1).
+        let config = Config::builder().intermediates(self.authorities());
+        let config = config.build().map_err(|_| DtlsError::Certificate)?;
+        let certificate = DtlsCertificate {
+            certificate: self.certificate.as_der().to_vec(),
+            private_key: self.private_key().to_vec(),
+        };
+        match Dtls::new_12(Arc::new(config), certificate, Instant::now()) {
+            Ok(_) => Ok(()),
+            Err(dtls::Error::CertificateError(CertificateError::OwnChainNotInOrder(_))) => {
+                Err(DtlsError::AuthoritiesOrder)
+            }
+            Err(_) => Err(DtlsError::Certificate),
+        }
     }
 
     /// What the other side is shown.

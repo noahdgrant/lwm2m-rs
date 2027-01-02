@@ -114,6 +114,9 @@ pub enum DtlsError {
     /// There are more than 31 certificates of authorities to show: see
     /// [`CertificateKeyPair::with_authorities`].
     TooManyAuthorities,
+    /// Of the certificates of authorities to show, one is not that of who has signed the one before it: see
+    /// [`CertificateKeyPair::with_authorities`].
+    AuthoritiesOrder,
     /// There is no URL for the certificate of the client, or one that is not an absolute URL of HTTP or
     /// HTTPS, or is too long: see [`CertificateUrl`].
     CertificateUrl,
@@ -145,6 +148,9 @@ impl fmt::Display for DtlsError {
             Self::TooManyAuthorities => write!(
                 f,
                 "at most {MAX_AUTHORITIES} certificates of authorities can be shown"
+            ),
+            Self::AuthoritiesOrder => f.write_str(
+                "each certificate to show has to be that of who has signed the one before it",
             ),
             Self::CertificateUrl => {
                 f.write_str("not a URL of HTTP or HTTPS for a certificate, of up to 255 bytes")
