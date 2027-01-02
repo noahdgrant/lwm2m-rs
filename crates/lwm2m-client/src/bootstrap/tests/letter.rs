@@ -402,6 +402,7 @@ fn what_an_object_of_the_application_does_not_take_is_not_consistent() {
         ("/3311/0", [lamp(0, DIMMER, 101)]),
         // A new one has to have whether it is on.
         ("/3311/5", [lamp(5, DIMMER, 10)]),
+        ("/3311/5/5851", [lamp(5, DIMMER, 10)]),
     ] {
         let mut setup = with_lamps(Config::default(), &[0], true);
         assert_eq!(setup.write(path, &nodes), ResponseType::Changed);
@@ -434,7 +435,7 @@ fn only_what_is_configurable_changes_when_the_application_wants_that() {
 }
 
 #[test]
-fn a_bootstrap_server_sets_the_clock_but_not_what_only_the_device_knows() {
+fn a_bootstrap_server_sets_the_clock_and_what_only_the_device_knows_stays() {
     use core::sync::atomic::{AtomicI64, Ordering};
     static TIME: AtomicI64 = AtomicI64::new(5);
     let mut setup = Setup::new();
@@ -448,15 +449,22 @@ fn a_bootstrap_server_sets_the_clock_but_not_what_only_the_device_knows() {
     setup.write_server(1, 101);
     let time = [of(3, 13, Value::Time(7))];
     assert_eq!(setup.write("/3/0/13", &time), ResponseType::Changed);
-    let measured = [of(3304, 5700, 1.5)];
-    let refused = setup.write("/3304/0/5700", &measured);
-    assert_eq!(refused, ResponseType::BadRequest);
-    // Among others an optional one is left out, and a mandatory one is not.
-    let place = of(3304, 5750, "attic");
-    let refused = [place.clone(), of(3304, 5700, 1.5)];
-    assert_eq!(setup.write("/3304/0", &refused), ResponseType::BadRequest);
-    let taken = [place, of(3304, 5601, 1.5)];
-    assert_eq!(setup.write("/3304/0", &taken), ResponseType::Changed);
+    // The MUST has no exception (section 6.1.7.5). The value is that of the sensor.
+    for measured in [of(3304, 5700, 1.5), of(3304, 5601, 1.5)] {
+        let path = measured.path.to_string();
+        assert_eq!(setup.write(&path, &[measured]), ResponseType::Changed);
+    }
+    let wrong = [of(3304, 5700, "warm")];
+    assert_eq!(
+        setup.write("/3304/0/5700", &wrong),
+        ResponseType::BadRequest
+    );
+    let place = [
+        of(3304, 5750, "attic"),
+        of(3304, 5700, 1.5),
+        of(3304, 5601, 1.5),
+    ];
+    assert_eq!(setup.write("/3304/0", &place), ResponseType::Changed);
     assert_eq!(setup.holds(3, 13), Some(Value::Time(5).into()));
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert_eq!(setup.holds(3, 13), Some(Value::Time(7).into()));
@@ -468,22 +476,27 @@ fn a_bootstrap_server_sets_the_clock_but_not_what_only_the_device_knows() {
 }
 
 #[test]
-fn a_time_that_the_device_cannot_set_is_refused_and_the_bootstrap_goes_on() {
-    for config in [Config::default(), Config::default().protected()] {
+fn a_time_that_the_device_cannot_set_stays_and_the_bootstrap_goes_on() {
+    use ResponseType::{BadRequest, Changed};
+    for (config, clock, answer) in [
+        (Config::default(), Some((|| 5) as fn() -> i64), Changed),
+        (Config::default().protected(), Some(|| 5), BadRequest),
+        // It does not have the resource.
+        (Config::default(), None, BadRequest),
+    ] {
         let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
         let mut setup = Setup::with(config, account);
-        setup.device.clock = Some(|| 5);
+        setup.device.clock = clock;
         let mut setup = setup.accepted();
         setup.write_server(1, 101);
         let time = of(3, 13, Value::Time(7));
-        let refused = setup.write("/3/0/13", slice::from_ref(&time));
-        assert_eq!(refused, ResponseType::BadRequest);
-        // Among others it is left out.
+        assert_eq!(setup.write("/3/0/13", slice::from_ref(&time)), answer);
         let both = [time, of(3, 14, "+01:00")];
         assert_eq!(setup.write("/3/0", &both), ResponseType::Changed);
         assert_eq!(setup.finish(), ResponseType::Changed);
         assert_eq!(setup.holds(3, 14), Some("+01:00".into()));
-        assert_eq!(setup.holds(3, 13), Some(Value::Time(5).into()));
+        let time = clock.map(|_| Value::Time(5).into());
+        assert_eq!(setup.holds(3, 13), time);
     }
 }
 

@@ -880,20 +880,20 @@ fn an_update_that_is_being_installed_goes_on() {
 }
 
 #[test]
-fn an_install_that_fails_leaves_the_package_unless_it_is_broken() {
+fn an_install_that_fails_leaves_the_package() {
     let failures = [
-        (Failure::UpdateFailed, is("2", "8"), 0),
-        (Failure::NoSpace, is("2", "8"), 0),
-        (Failure::IntegrityCheckFailed, is("0", "5"), 1),
+        (Failure::UpdateFailed, is("2", "8")),
+        (Failure::NoSpace, is("2", "8")),
+        (Failure::IntegrityCheckFailed, is("2", "5")),
     ];
-    for (failure, state, discards) in failures {
+    for (failure, state) in failures {
         let mut objects = objects();
         let mut peer = Peer::new(&mut objects);
         peer.push(&image(100), OPAQUE, &mut objects);
         objects.2.firmware.next = Some(Progress::Failed(failure));
         assert_eq!(peer.update(&mut objects), "2.04");
         assert_eq!(peer.state(&mut objects), state);
-        assert_eq!(objects.2.firmware.discards, discards);
+        assert_eq!(objects.2.firmware.discards, 0);
     }
 }
 
@@ -1316,14 +1316,22 @@ fn values_in_pieces_count_as_transfers() {
     assert_eq!(peer.code(second, &mut objects), "4.13");
 }
 
+#[cfg(feature = "access-control")]
 /// A device with two servers, which both observe the State and the Update Result.
 struct Several {
     endpoint: Endpoint<fn(&mut [u8])>,
-    objects: (Security, Server, Device, FirmwareUpdate<Flash>),
+    objects: (
+        Security,
+        Server,
+        Device,
+        FirmwareUpdate<Flash>,
+        lwm2m_client::objects::AccessControl,
+    ),
     peers: Vec<endpoint::Peer>,
     message_id: u16,
 }
 
+#[cfg(feature = "access-control")]
 impl Several {
     fn new() -> Self {
         let update = FirmwareUpdate::new(Flash::new()).with_pull([Protocol::Https]);
@@ -1332,6 +1340,7 @@ impl Several {
             Server::default(),
             Device::default(),
             update,
+            lwm2m_client::objects::AccessControl::default(),
         );
         for id in [1, 2] {
             let account = SecurityAccount::server(id, "coap://localhost", Credentials::None);
@@ -1414,6 +1423,7 @@ impl Several {
     }
 }
 
+#[cfg(feature = "access-control")]
 #[test]
 fn each_server_is_told_whatever_one_of_them_does() {
     let mut several = Several::new();

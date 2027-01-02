@@ -6,8 +6,8 @@ use lwm2m_client::{
     endpoint::Config as EndpointConfig,
     objects::{
         AccessControl, AccessControlInstance, AccessRights, ConnectivityMonitoring,
-        ConnectivityStatistics, Credentials, Device, Location, NetworkBearer, Position, Security,
-        SecurityAccount, Server as ServerObject,
+        ConnectivityStatistics, Credentials, Device, HandshakeOptions, Location, NetworkBearer,
+        Position, Security, SecurityAccount, Server as ServerObject,
     },
 };
 use lwm2m_core::{
@@ -17,22 +17,28 @@ use lwm2m_core::{
     registration::{ProtocolVersion, Register},
     status::StatusCode,
 };
-use lwm2m_interop::{LeshanBootstrapServer, LeshanClient, LeshanServer, Network, soon};
+use lwm2m_interop::{
+    ClientCredentials, LeshanBootstrapServer, LeshanClient, LeshanServer, Network, file, soon,
+};
 use lwm2m_server::{
     AnyNameFromAnywhere, Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
     bootstrap::{Account, Answers, Config, Configuration, Event, Provider},
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
-    Client, DtlsPeer, DtlsServer, Endpoint, PreSharedKey, Server, ServerError, UdpPeer, UdpServer,
-    default_bootstrap_config, default_client_config,
+    Certificate, CertificateKeyPair, CertificateUsage, Client, DtlsConfig, DtlsCredentials,
+    DtlsIdentity, DtlsPeer, DtlsServer, Endpoint, PreSharedKey, RawKeyPair, RawPublicKey, Server,
+    ServerError, UdpPeer, UdpServer, default_bootstrap_config, default_client_config,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use crate::authority;
+use crate::keys::{DEVICE, Keys, OTHER, SERVER, Template};
+
 const NAME: &str = "my-device";
 
-type Objects = (Security, ServerObject, Device);
+type Objects = (Security, ServerObject, Device, AccessControl);
 
 fn objects() -> Objects {
     let uri = format!("coap://127.0.0.1:{}", LeshanBootstrapServer::PORT);
@@ -42,6 +48,8 @@ fn objects() -> Objects {
         // From an earlier bootstrap.
         ServerObject::new(9, 60),
         Device::default(),
+        // Leshan gives it two servers.
+        AccessControl::default(),
     )
 }
 
@@ -202,9 +210,8 @@ async fn leshan_has_to_give_our_client_of_1_0_rights_with_several_servers() {
     let mut leshan = LeshanBootstrapServer::start(&network).await;
     let mut configuration = configuration(false);
     leshan.configure(NAME, &configuration).await;
-    let (security, servers, device) = objects();
-    let mut objects = (security, servers, device, AccessControl::default());
-    let bootstrap = |objects: &(Security, _, _, _)| {
+    let mut objects = objects();
+    let bootstrap = |objects: &Objects| {
         let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
         let mut config = default_bootstrap_config();
         config.version = ProtocolVersion::V1_0;
@@ -246,7 +253,7 @@ async fn leshan_deletes_everything_our_client_has_but_the_device() {
     configuration["toDelete"] = json!(["/"]);
     leshan.configure(NAME, &configuration).await;
 
-    let (security, servers, device) = objects();
+    let (security, servers, device, rights) = objects();
     let mut location = Location::default();
     location.position = Some(Position::new(1.0, 2.0, 3));
     let mut objects = (
@@ -256,6 +263,7 @@ async fn leshan_deletes_everything_our_client_has_but_the_device() {
         ConnectivityMonitoring::new(NetworkBearer::Ethernet, 0),
         location,
         ConnectivityStatistics::default(),
+        rights,
     );
     let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
     let bootstrap = Bootstrap::new(connector, BootstrapRequest::new(NAME)).unwrap();
@@ -294,8 +302,7 @@ async fn leshan_gives_our_client_the_rights_of_each_server() {
     });
     leshan.configure(NAME, &configuration).await;
 
-    let (security, servers, device) = objects();
-    let mut objects = (security, servers, device, AccessControl::default());
+    let mut objects = objects();
     let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
     let parameters = BootstrapRequest::new(NAME);
     let bootstrap = Bootstrap::new(connector, parameters).unwrap();
@@ -556,43 +563,100 @@ async fn leshans_client_says_what_it_has_before_and_after_it_is_configured() {
 }
 
 /// What a device has for its bootstrap server, and what it is given for its server.
-const BOOTSTRAP_KEY: [u8; 16] = [0xAB; 16];
-const HEX_BOOTSTRAP_KEY: &str = "abababababababababababababababab";
-const KEY: [u8; 16] = [0xCD; 16];
-const HEX_KEY: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+pub const BOOTSTRAP_KEY: [u8; 16] = [0xAB; 16];
+pub const KEY: [u8; 16] = [0xCD; 16];
 
-fn credentials(key: [u8; 16]) -> Credentials {
+pub fn pre_shared_key(key: [u8; 16]) -> Credentials {
     Credentials::PreSharedKey {
         identity: NAME.into(),
         key: key.into(),
     }
 }
 
-#[tokio::test]
-async fn our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got() {
+fn raw_public_key(own: &Keys, server_public_key: Vec<u8>) -> Credentials {
+    Credentials::RawPublicKey {
+        public_key: own.public(),
+        private_key: own.private(),
+        server_public_key,
+    }
+}
+
+pub fn certificate(own: &Keys, server_certificate: Vec<u8>) -> Credentials {
+    Credentials::Certificate {
+        certificate: Template::new(NAME, own).self_signed(own),
+        private_key: own.private(),
+        server_certificate,
+    }
+}
+
+/// That of our server, or of Leshan's bootstrap server.
+pub fn server_certificate() -> Vec<u8> {
+    Template::new("localhost", &SERVER).self_signed(&SERVER)
+}
+
+/// What Leshan has to know of a client with these.
+fn known_by(credentials: &Credentials) -> ClientCredentials<'_> {
+    match credentials {
+        Credentials::PreSharedKey { key, .. } => ClientCredentials::PreSharedKey(key),
+        Credentials::RawPublicKey { public_key, .. } => ClientCredentials::RawPublicKey(public_key),
+        Credentials::Certificate { .. } => ClientCredentials::Certificate,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What Leshan's server shows, in DER.
+struct Shown {
+    public_key: Vec<u8>,
+    certificate: Vec<u8>,
+}
+
+/// Our client has `before` for Leshan's bootstrap server, and gets what `given` makes for its server.
+async fn our_client_is_given(before: Credentials, given: impl FnOnce(Shown) -> Credentials) {
+    let options = HandshakeOptions::default();
+    our_client_is_given_with(before, &[], &options, given).await;
+}
+
+/// The same with these options for Leshan's server, and for how our client checks it.
+async fn our_client_is_given_with(
+    before: Credentials,
+    server_args: &[&str],
+    options: &HandshakeOptions,
+    given: impl FnOnce(Shown) -> Credentials,
+) {
     let network = Network::new();
-    let mut leshan = LeshanBootstrapServer::start(&network).await;
-    let mut server = LeshanServer::start(&network).await;
-    leshan.set_key(NAME, HEX_BOOTSTRAP_KEY).await;
-    let mut given = configuration(false);
-    given["servers"] = json!({"0": given["servers"]["0"]});
-    let security = given["security"]["1"].as_object_mut().unwrap();
+    let private = file(&SERVER.private());
+    let (public, certificate) = (file(&SERVER.public()), file(&server_certificate()));
+    let args = match before {
+        Credentials::Certificate { .. } => ["-xcert", &certificate, "-xprik", &private],
+        _ => ["-rpubk", &public, "-rprik", &private],
+    };
+    let mut leshan = LeshanBootstrapServer::start_with(&network, &args).await;
+    let mut server = LeshanServer::start_with(&network, server_args).await;
+    let given = given(Shown {
+        public_key: server.public_key().await,
+        certificate: server.certificate().await,
+    });
+    leshan.set_credentials(NAME, &known_by(&before)).await;
+    server.set_credentials(NAME, &known_by(&given)).await;
+    let mut configured = configuration(false);
+    configured["servers"] = json!({"0": configured["servers"]["0"]});
+    let security = configured["security"]["1"].as_object_mut().unwrap();
+    let (mode, [public_key, server_public_key, secret_key]) = given.to_resources();
     security["uri"] = json!("coaps://127.0.0.1:5684");
-    security["securityMode"] = json!("PSK");
-    security["publicKeyOrId"] = json!(NAME.as_bytes());
-    security["secretKey"] = json!(KEY);
-    given["security"] = json!({"1": given["security"]["1"]});
-    leshan.configure(NAME, &given).await;
-    let details = json!({"identity": NAME, "key": HEX_KEY});
-    let security = json!({"endpoint": NAME, "tls": {"mode": "psk", "details": details}});
-    let (status, _) = server
-        .request("PUT", "/api/security/clients/", Some(&security))
-        .await;
-    assert_eq!(status, 200);
+    security["securityMode"] = json!(["PSK", "RPK", "X509"][usize::try_from(mode).unwrap()]);
+    security["publicKeyOrId"] = json!(public_key);
+    security["serverPublicKey"] = json!(server_public_key);
+    security["secretKey"] = json!(secret_key);
+    if options.usage == CertificateUsage::TrustAnchorAssertion {
+        security.insert("certificateUsage".into(), json!("TRUST_ANCHOR_ASSERTION"));
+    }
+    security.insert("sni".into(), json!(options.server_name));
+    configured["security"] = json!({"1": configured["security"]["1"]});
+    leshan.configure(NAME, &configured).await;
 
     let mut objects = objects();
     let uri = format!("coaps://127.0.0.1:{}", LeshanBootstrapServer::SECURE_PORT);
-    objects.0 = Security::new(SecurityAccount::bootstrap(uri, credentials(BOOTSTRAP_KEY)));
+    objects.0 = Security::new(SecurityAccount::bootstrap(uri, before));
     let parameters = BootstrapRequest::new(NAME);
     let done = bootstrap(&mut objects, parameters, ProtocolVersion::V1_1).await;
     let done = done.unwrap();
@@ -601,7 +665,8 @@ async fn our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key
 
     let account = &done.servers[0];
     let security = &objects.0.accounts[&account.security_instance];
-    assert_eq!(security.credentials, credentials(KEY));
+    assert_eq!(security.credentials, given);
+    assert_eq!(security.handshake, *options);
     let connector = AccountConnector::new(security).unwrap();
     let mut config = default_client_config();
     config.server_instance = account.server_instance;
@@ -613,32 +678,135 @@ async fn our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key
 }
 
 #[tokio::test]
-async fn leshans_client_is_configured_by_us_over_dtls_and_registers_with_the_key_it_got() {
-    let network = Network::new();
-    let bind = async |port: u16, key: [u8; 16]| {
-        let keys = move |identity: &[u8]| {
-            let key = PreSharedKey::new(key).ok();
-            key.filter(|_| identity == NAME.as_bytes())
-        };
-        DtlsServer::bind(("127.0.0.1", port), keys).await.unwrap()
+async fn our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got() {
+    our_client_is_given(pre_shared_key(BOOTSTRAP_KEY), |_| pre_shared_key(KEY)).await;
+}
+
+#[tokio::test]
+async fn our_client_with_a_pre_shared_key_gets_raw_public_keys_from_leshan() {
+    let given = |server: Shown| raw_public_key(&OTHER, server.public_key);
+    our_client_is_given(pre_shared_key(BOOTSTRAP_KEY), given).await;
+}
+
+#[tokio::test]
+async fn our_client_with_a_raw_public_key_is_configured_by_leshan() {
+    let before = raw_public_key(&DEVICE, SERVER.public());
+    our_client_is_given(before, |server| raw_public_key(&OTHER, server.public_key)).await;
+}
+
+#[tokio::test]
+async fn our_client_with_a_pre_shared_key_gets_a_certificate_from_leshan() {
+    let given = |server: Shown| certificate(&OTHER, server.certificate);
+    our_client_is_given(pre_shared_key(BOOTSTRAP_KEY), given).await;
+}
+
+#[tokio::test]
+async fn our_client_with_a_certificate_is_configured_by_leshan() {
+    let before = certificate(&DEVICE, server_certificate());
+    our_client_is_given(before, |server| certificate(&OTHER, server.certificate)).await;
+}
+
+#[tokio::test]
+async fn our_client_gets_an_authority_and_the_name_of_its_server_from_leshan() {
+    let chain = file(authority::chain_of_server().as_bytes());
+    let (private, root) = (file(&SERVER.private()), file(&authority::root()));
+    let args = ["-xcert", &chain, "-xprik", &private, "-ts", &root];
+    let mut options = HandshakeOptions::default();
+    options.usage = CertificateUsage::TrustAnchorAssertion;
+    options.server_name = Some(authority::SERVER_NAME.into());
+    let given = |_| Credentials::Certificate {
+        certificate: authority::client_below_root(NAME, &OTHER),
+        private_key: OTHER.private(),
+        server_certificate: authority::root(),
     };
-    let (server, driver) = Server::new(bind(5684, KEY).await, ServerConfig::default());
+    our_client_is_given_with(pre_shared_key(BOOTSTRAP_KEY), &args, &options, given).await;
+}
+
+#[tokio::test]
+async fn leshan_takes_our_client_when_it_asks_for_the_name_that_leshan_gave_it() {
+    let mut options = HandshakeOptions::default();
+    options.server_name = Some(authority::SERVER_NAME.into());
+    let given: [fn(Shown) -> Credentials; 3] = [
+        |_| pre_shared_key(KEY),
+        |server| raw_public_key(&OTHER, server.public_key),
+        |server| certificate(&OTHER, server.certificate),
+    ];
+    for given in given {
+        our_client_is_given_with(pre_shared_key(BOOTSTRAP_KEY), &[], &options, given).await;
+    }
+}
+
+/// Our server on this port, which knows a device by these credentials, and shows the certificate
+/// `own`.
+pub async fn dtls_server(port: u16, known: Credentials, own: &[u8]) -> DtlsServer {
+    let certificate = Certificate::new(own).unwrap();
+    let own = RawPublicKey::new(SERVER.public()).unwrap();
+    let own = RawKeyPair::new(own, SERVER.private()).unwrap();
+    let certified = CertificateKeyPair::new(certificate, SERVER.private()).unwrap();
+    let (shared, raw) = (known.clone(), known.clone());
+    let credentials = DtlsCredentials::new()
+        .with_pre_shared_keys(move |asked| match &shared {
+            Credentials::PreSharedKey { identity, key } if identity == asked => {
+                PreSharedKey::new(key.clone()).ok()
+            }
+            _ => None,
+        })
+        .with_raw_public_keys(own, move |asked| match &raw {
+            Credentials::RawPublicKey { public_key, .. } if public_key == asked => {
+                Some(NAME.into())
+            }
+            _ => None,
+        })
+        .with_certificates(certified, move |asked| match &known {
+            Credentials::Certificate { certificate, .. } if certificate == asked.as_der() => {
+                Some(NAME.into())
+            }
+            _ => None,
+        });
+    let config = DtlsConfig::default();
+    DtlsServer::bind_with_credentials(("127.0.0.1", port), credentials, config)
+        .await
+        .unwrap()
+}
+
+/// Leshan's client has `before` for our bootstrap server, with the options for it, and gets `given`
+/// for our server.
+async fn leshans_client_is_given(args: &[&str], before: Credentials, given: Credentials) {
+    let usage = CertificateUsage::default();
+    leshans_client_is_given_with(args, before, given, server_certificate(), usage).await;
+}
+
+/// The same with a certificate of our servers, and what that in `given` is for.
+async fn leshans_client_is_given_with(
+    args: &[&str],
+    before: Credentials,
+    given: Credentials,
+    own: Vec<u8>,
+    usage: CertificateUsage,
+) {
+    let network = Network::new();
+    let (server, driver) = Server::new(
+        dtls_server(5684, given.clone(), &own).await,
+        ServerConfig::default(),
+    );
     let mut registrations = server.events().unwrap();
     tokio::spawn(driver.run());
-    let provider = |_: &DtlsPeer, request: &BootstrapRequest| {
+    let given_by_us = given.clone();
+    let provider = move |_: &DtlsPeer, request: &BootstrapRequest| {
         assert_eq!(request.endpoint.as_deref(), Some(NAME));
-        let account = Account::new(123, "coaps://127.0.0.1:5684", credentials(KEY));
+        let mut account = Account::new(123, "coaps://127.0.0.1:5684", given_by_us.clone());
+        account.handshake.usage = usage;
         Ok(Configuration::new()
             .delete(Path::Object(0))
             .delete(Path::Object(1))
             .server(&account))
     };
-    let transport = bind(5784, BOOTSTRAP_KEY).await;
+    let transport = dtls_server(5784, before, &own).await;
     let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
     let mut events = bootstrap_server.events();
     tokio::spawn(bootstrap_server.run());
 
-    let args = ["-b", "-i", NAME, "-p", HEX_BOOTSTRAP_KEY];
+    let args = [&["-b"], args].concat();
     let _leshan = LeshanClient::start(&network, "coaps://127.0.0.1:5784", NAME, &args);
     let started = soon("the bootstrap", events.recv()).await.unwrap();
     assert!(matches!(started, Event::Started { .. }), "{started:?}");
@@ -650,7 +818,76 @@ async fn leshans_client_is_configured_by_us_over_dtls_and_registers_with_the_key
     };
     let device = server.by_id(id).await.unwrap().unwrap();
     assert_eq!(device.endpoint, NAME);
-    assert_eq!(device.address.identity(), NAME.as_bytes());
+    match (&given, device.address.identity()) {
+        (Credentials::PreSharedKey { identity, .. }, DtlsIdentity::PreSharedKey(proved)) => {
+            assert_eq!(identity, proved);
+        }
+        (Credentials::RawPublicKey { public_key, .. }, DtlsIdentity::RawPublicKey(proved)) => {
+            assert_eq!(public_key, proved);
+        }
+        (Credentials::Certificate { certificate, .. }, DtlsIdentity::Certificate(proved)) => {
+            assert_eq!(certificate, proved.as_der());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+const PRE_SHARED_KEY: [&str; 4] = ["-i", NAME, "-p", "abababababababababababababababab"];
+
+#[tokio::test]
+async fn leshans_client_is_configured_by_us_over_dtls_and_registers_with_the_key_it_got() {
+    let (before, given) = (pre_shared_key(BOOTSTRAP_KEY), pre_shared_key(KEY));
+    leshans_client_is_given(&PRE_SHARED_KEY, before, given).await;
+}
+
+#[tokio::test]
+async fn leshans_client_with_a_pre_shared_key_gets_raw_public_keys_from_us() {
+    let (before, given) = (
+        pre_shared_key(BOOTSTRAP_KEY),
+        raw_public_key(&OTHER, SERVER.public()),
+    );
+    leshans_client_is_given(&PRE_SHARED_KEY, before, given).await;
+}
+
+#[tokio::test]
+async fn leshans_client_with_a_raw_public_key_is_configured_by_us() {
+    let own = (file(&OTHER.public()), file(&OTHER.private()));
+    let expected = file(&SERVER.public());
+    let args = ["-cpubk", &own.0, "-cprik", &own.1, "-spubk", &expected];
+    let keys = raw_public_key(&OTHER, SERVER.public());
+    leshans_client_is_given(&args, keys.clone(), keys).await;
+}
+
+#[tokio::test]
+async fn leshans_client_with_a_pre_shared_key_gets_a_certificate_from_us() {
+    let (before, given) = (
+        pre_shared_key(BOOTSTRAP_KEY),
+        certificate(&OTHER, server_certificate()),
+    );
+    leshans_client_is_given(&PRE_SHARED_KEY, before, given).await;
+}
+
+#[tokio::test]
+async fn leshans_client_gets_an_authority_from_us() {
+    let given = Credentials::Certificate {
+        certificate: authority::client_below_root(NAME, &OTHER),
+        private_key: OTHER.private(),
+        server_certificate: authority::root(),
+    };
+    let before = pre_shared_key(BOOTSTRAP_KEY);
+    let own = authority::server_below_root();
+    let usage = CertificateUsage::TrustAnchorAssertion;
+    leshans_client_is_given_with(&PRE_SHARED_KEY, before, given, own, usage).await;
+}
+
+#[tokio::test]
+async fn leshans_client_with_a_certificate_is_configured_by_us() {
+    let own = Template::new(NAME, &OTHER).self_signed(&OTHER);
+    let own = (file(&own), file(&OTHER.private()));
+    let expected = file(&server_certificate());
+    let args = ["-ccert", &own.0, "-cprik", &own.1, "-scert", &expected];
+    let given = certificate(&OTHER, server_certificate());
+    leshans_client_is_given(&args, given.clone(), given).await;
 }
 
 /// When a later version can, this fails, and the docs that say so have to change.

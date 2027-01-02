@@ -5,13 +5,13 @@ use lwm2m_core::{
     coap::{CoapOption, MessageClass, Packet, RequestType},
     registration::ProtocolVersion,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::{net::UdpSocket, sync::mpsc::UnboundedReceiver, time::timeout};
 
 use crate::{
     Network,
     process::Demo,
-    server::{events, request},
+    server::{ClientCredentials, events, request, set_credentials},
     soon,
 };
 
@@ -19,7 +19,8 @@ const PROBE: &str = "probe";
 const WEB_PORT: u16 = 8081;
 
 /// Leshan's bootstrap server demo, for CoAP on port [`PORT`](Self::PORT) of every address, and for
-/// CoAP over DTLS on [`SECURE_PORT`](Self::SECURE_PORT). It can run next to a [`LeshanServer`](crate::LeshanServer). It is killed when this is dropped.
+/// CoAP over DTLS on [`SECURE_PORT`](Self::SECURE_PORT). It can run next to a
+/// [`LeshanServer`](crate::LeshanServer). It is killed when this is dropped.
 pub struct LeshanBootstrapServer {
     _demo: Demo,
     events: UnboundedReceiver<(String, Value)>,
@@ -33,8 +34,13 @@ impl LeshanBootstrapServer {
     pub const SECURE_PORT: u16 = 5784;
 
     /// Starts it, and waits until it is ready.
-    pub async fn start(_: &Network) -> Self {
-        let args = ["-lp", "5783", "-slp", "5784", "-wp", "8081"];
+    pub async fn start(network: &Network) -> Self {
+        Self::start_with(network, &[]).await
+    }
+
+    /// The same with more of the demo's options, such as those of its keys.
+    pub async fn start_with(_: &Network, args: &[&str]) -> Self {
+        let args = [&["-lp", "5783", "-slp", "5784", "-wp", "8081"], args].concat();
         let mut demo = Demo::start("bsserver", &args);
         demo.wait_for_log("Web server started").await;
         let events = events(WEB_PORT).await.expect("the server has events");
@@ -76,13 +82,9 @@ impl LeshanBootstrapServer {
         assert_eq!(status, 200, "{answer}");
     }
 
-    /// Sets the pre-shared key a client has for this server, in hex. Its identity is its name.
-    pub async fn set_key(&self, endpoint: &str, key: &str) {
-        let details = json!({"identity": endpoint, "key": key});
-        let security = json!({"endpoint": endpoint, "tls": {"mode": "psk", "details": details}});
-        let path = "/api/security/clients/";
-        let (status, answer) = request(WEB_PORT, "PUT", path, Some(&security)).await;
-        assert_eq!(status, 200, "{answer}");
+    /// Sets how a client proves to this server over DTLS who it is.
+    pub async fn set_credentials(&self, endpoint: &str, credentials: &ClientCredentials<'_>) {
+        set_credentials(WEB_PORT, endpoint, credentials).await;
     }
 
     /// Waits for an event about the session of a client, such as `finished` or `failed`, and

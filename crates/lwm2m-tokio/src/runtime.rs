@@ -52,6 +52,11 @@ impl Clock {
         (self.start.checked_add(time)).unwrap_or_else(|| self.start + YEARS)
     }
 
+    /// The time of this clock at that moment.
+    pub fn time(&self, at: Instant) -> Duration {
+        at.saturating_duration_since(self.start)
+    }
+
     /// Waits for a time, or for ever when there is none.
     pub async fn wait_until(&self, time: Option<Duration>) {
         match time {

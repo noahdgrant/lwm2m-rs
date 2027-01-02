@@ -1,7 +1,7 @@
 #[cfg(feature = "firmware-update")]
 mod uploads;
 
-use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
@@ -23,12 +23,12 @@ use lwm2m_core::{
 use crate::{
     access,
     attempts::{Attempts, with_busy},
-    bootstrap::view,
+    bootstrap::{self, Changes, view},
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
-    host,
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{self, Contents, Error, Objects},
     observation::{Answers, Context, Defaults, Limits, Observations, Sent},
+    uri::Destination,
 };
 
 /// The Server object, and those of its resources that the client acts on.
@@ -259,6 +259,33 @@ pub struct Sleep {
     /// When it has to be awake again, and call [`Client::handle_timeout`]. It is after `from`. `None`
     /// when the client has nothing to do until the application calls it.
     pub until: Option<Duration>,
+}
+
+/// What a bootstrap has made of the account that a client is for: see [`Client::bootstrapped`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "the connection may have to be made again"]
+pub enum AccountState {
+    /// It is the same. The client goes on, over the connection there is.
+    Same,
+    /// The server is the same, but its instance of the Security object was written, or is another
+    /// now. So its address or the credentials may have changed.
+    ///
+    /// Close the connection, make a new one to the server as the objects have it now, and call
+    /// [`Client::reconnected`]: the client registers again (LwM2M 1.0.2, section 5.2.5). It does so
+    /// too when it had given up, or was waiting, and starts over the count of attempts. Only one that
+    /// was never told to [`register`](Client::register), or was told to
+    /// [`deregister`](Client::deregister) since, does not. When there may be no connection, call
+    /// [`Client::register`] if [`Client::starts_over`] says so: that tries again as any other does.
+    Renewed,
+    /// The client's instance of the Server object ([`Config::server_instance`]) is not there any more,
+    /// or is about another server, or no instance of the Security object is about its server. The
+    /// device may still have an account of the same server, with another instance of the Server object:
+    /// that takes a new client, as this one stays with its instance.
+    ///
+    /// Deregister if the old server should know, close the connection, and end the client
+    /// ([`Client::close`]). [`bootstrap::servers`](crate::bootstrap::servers) says which servers there
+    /// are now.
+    Gone,
 }
 
 impl Default for Config {
@@ -522,6 +549,9 @@ pub enum Failure {
     GivenUp,
     /// The message could not be sent.
     NotSent(SendError),
+    /// The parameters have no endpoint name, and the URI of the server is without security, so the server
+    /// could not know which device it is (LwM2M Core 1.1.1, section 7.3.1). Nothing was sent.
+    NoName,
     /// The block-wise transfer of the message, or of the response, could not go on, or
     /// the response was rejected.
     Transfer(blockwise::Failure),
@@ -549,7 +579,8 @@ fn says(response: &Packet, code: ResponseType) -> bool {
 pub enum RegistrationError {
     /// A parameter is wrong.
     Parameter(ParameterError),
-    /// The parameters do not fit in a datagram.
+    /// The parameters do not fit in a message, also with the objects in the smallest blocks: see
+    /// [`max_message`](lwm2m_core::exchange::Params::max_message).
     TooLarge,
     /// The object with this ID is not there: the Server object (1) or the Device object (3), which
     /// have to be in each Register (LwM2M Core 1.1, section 6.2.1).
@@ -569,7 +600,7 @@ impl fmt::Display for RegistrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parameter(error) => error.fmt(f),
-            Self::TooLarge => f.write_str("too large for a datagram"),
+            Self::TooLarge => f.write_str("too large for a message, also in the smallest blocks"),
             Self::NoObject(id) => f.write_str(no_object(*id)),
             Self::Binding => {
                 f.write_str("the Binding of the Server object (/1/x/7) says something else")
@@ -946,10 +977,18 @@ pub struct Client<R> {
     transfers: Transfers,
     params: blockwise::Params,
     /// The Uri-Host option of each request.
-    host: Option<String>,
+    destination: Destination,
     random: R,
     retry: Retry,
     server_instance: u16,
+    /// The Short Server ID and the instance of the Security object of the server, for
+    /// [`Client::bootstrapped`].
+    account: Option<(u16, u16)>,
+    /// Whether the application wants it to be registered.
+    is_wanted: bool,
+    /// Whether to register over the next connection, whatever became of the attempts before: the
+    /// account is another since.
+    starts_over: bool,
     dispatcher: Dispatcher,
     /// Of the next question to an object.
     next_ticket: TicketId,
@@ -1016,7 +1055,8 @@ impl<R: Random> Client<R> {
         config: Config,
         random: R,
     ) -> Result<Self, RegistrationError> {
-        let client = Self::with_any(parameters, objects, config, random)?;
+        let mut client = Self::with_any(parameters, objects, config, random)?;
+        client.account = client.find_account(objects);
         match missing_object(objects) {
             Some(id) => Err(RegistrationError::NoObject(id)),
             None => Ok(client),
@@ -1030,7 +1070,29 @@ impl<R: Random> Client<R> {
     /// It is as it stands in the URI, also with percent-encoding. What cannot be the host of a URI
     /// counts as an address.
     pub fn set_server_host(&mut self, host: &str) {
-        self.host = host::option_for(host);
+        self.destination = self.destination.with_host(host);
+    }
+
+    /// Says the whole URI of the server, such as `coap://leshan.example.com/lwm2m`. The host is as for
+    /// [`set_server_host`](Self::set_server_host). The path, if it has one, is before those of a
+    /// Register and a Send, and so `/lwm2m/rd` here (LwM2M Transport 1.1, section 6.4.3), and these
+    /// have its query too. The registration is where the server says.
+    ///
+    /// The scheme says whether there is security, as [`set_secure`](Self::set_secure) does: with `coaps`
+    /// there is, and with `coap` there is not.
+    ///
+    /// What [`ServerUri`](crate::ServerUri) cannot read is as an address without a path.
+    pub fn set_server_uri(&mut self, uri: &str) {
+        self.destination = Destination::of(uri);
+    }
+
+    /// Says whether the messages go over a security protocol that tells the server who the device is, such
+    /// as DTLS. Until this or [`set_server_uri`](Self::set_server_uri) says so they do not.
+    ///
+    /// Without it the parameters need an [endpoint name](Register::endpoint) (LwM2M Core 1.1.1, section
+    /// 7.3.1), or the client does not register: [`Failure::NoName`].
+    pub fn set_secure(&mut self, is_secure: bool) {
+        self.destination.set_secure(is_secure);
     }
 
     /// The same, whatever objects there are.
@@ -1073,10 +1135,13 @@ impl<R: Random> Client<R> {
         let mut client = Self {
             transfers: new_transfers(config.transfers, &mut random),
             params: config.transfers,
-            host: None,
+            destination: Destination::default(),
             random,
             retry: config.retry,
             server_instance: config.server_instance,
+            account: None,
+            is_wanted: false,
+            starts_over: false,
             held_until: None,
             dispatcher,
             next_ticket,
@@ -1107,16 +1172,28 @@ impl<R: Random> Client<R> {
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
-        client.wanted.check()?;
+        client
+            .wanted
+            .check(&client.params, &Destination::default())?;
         client.look_at(objects);
-        client.wanted.check()?;
+        client
+            .wanted
+            .check(&client.params, &Destination::default())?;
         Ok(client)
+    }
+
+    /// Fills this from the source of randomness that it was made with, such as for the handshake of
+    /// the connection it is used on.
+    pub fn fill_random(&mut self, bytes: &mut [u8]) {
+        self.random.fill(bytes);
     }
 
     /// Registers now, whatever the client was doing, and starts over the count of attempts.
     ///
     /// When the connection to the server is a new one, call [`reconnected`](Self::reconnected).
     pub fn register(&mut self, now: Duration) {
+        self.is_wanted = true;
+        self.starts_over = false;
         self.drop_pending();
         self.attempts = Attempts::first();
         self.was_brief = false;
@@ -1154,11 +1231,14 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Tells the client that its server has ended the DTLS session, or has refused the handshake,
-    /// with the alert of this number (RFC 5246, section 7.2). The Server object has it from then on
-    /// (`/1/x/11`), and that is all this does: call [`disconnected`](Self::disconnected) as after
-    /// any other end. [`needs_credentials`](crate::needs_credentials) says whether the next attempt
-    /// can succeed.
+    /// Tells the client that its server has sent the DTLS alert of this number (RFC 5246, section
+    /// 7.2), whether that ends anything or not. The Server object has it from then on (`/1/x/11`),
+    /// and that is all this does: when the session or the handshake has ended, call
+    /// [`disconnected`](Self::disconnected) as after any other end.
+    /// [`needs_credentials`](crate::needs_credentials) says whether the next attempt can succeed.
+    ///
+    /// Anyone can forge the alerts of a handshake, as many as they like. Give the last one once the
+    /// handshake is over, and not each, so that the server is not notified of them all.
     pub fn alert_received(&mut self, alert: u8, objects: &mut dyn Objects, now: Duration) {
         let instance = self.server_instance;
         if let Some(server) = view::find(objects, SERVER) {
@@ -1174,7 +1254,8 @@ impl<R: Random> Client<R> {
     /// A client that was registered registers again, as it has to (LwM2M Transport 1.1, section
     /// 6.4.3). A Register or a De-register with no answer yet is sent again. One that failed is
     /// tried again when it would have been, so reconnecting for each attempt does not make them
-    /// more frequent. A client that is doing nothing goes on doing nothing.
+    /// more frequent. A client that is doing nothing goes on doing nothing. Both are otherwise after
+    /// [`AccountState::Renewed`]: then it registers.
     ///
     /// Messages belong to the connection they were sent on (RFC 7252, section 9.1). Those not
     /// sent yet are dropped, as are the requests that wait for an object. Those that nobody
@@ -1183,6 +1264,9 @@ impl<R: Random> Client<R> {
     /// security: the client goes on by itself.
     pub fn reconnected(&mut self, now: Duration) {
         self.drop_connection();
+        if self.starts_over {
+            return self.register(now);
+        }
         match &mut self.state {
             State::Idle | State::Retrying(_) | State::Disabled(_) => {}
             State::Registering { leaving } => {
@@ -1226,7 +1310,7 @@ impl<R: Random> Client<R> {
         let mut wanted = self.wanted.clone();
         self.given.set(&mut wanted.parameters);
         wanted.parameters.apply(change);
-        wanted.check()?;
+        wanted.check(&self.params, &self.destination)?;
         let given = Modes::of(&wanted.parameters);
         // A change of something else is fine while a server has it otherwise.
         if change.bindings.is_some() || change.queue_mode.is_some() {
@@ -1281,6 +1365,73 @@ impl<R: Random> Client<R> {
         self.look_at(objects);
         self.update_if_needed(now);
         self.report(objects, now);
+    }
+
+    /// Tells the client that a bootstrap has changed the objects, which have these changes already, and
+    /// says whether its connection can stay. An [`Endpoint`](crate::endpoint::Endpoint) does all of
+    /// this by itself.
+    ///
+    /// When the instance of the Security object that is about the client's server was written, the
+    /// connection to that server has to be closed and made again with what is there now (LwM2M 1.0.2,
+    /// section 5.2.5). That is so also when the same was written once more, as the client does not
+    /// look at keys. With [`AccountState::Same`] this does what
+    /// [`objects_changed`](Self::objects_changed) and [`values_changed`](Self::values_changed) do, for
+    /// all the changes. Otherwise it sends nothing.
+    ///
+    /// Call it once for each bootstrap that succeeds, for each client: with the changes of
+    /// [`Finished`](crate::bootstrap::Event::Finished), or after
+    /// [`Bootstrap::stored`](crate::bootstrap::Bootstrap::stored) when the application stores them
+    /// first. The Security object has to be among the client's objects, both now and when the client
+    /// was made. When it is not there now this is [`AccountState::Gone`].
+    pub fn bootstrapped(
+        &mut self,
+        changes: &Changes,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) -> AccountState {
+        let before = self.account;
+        let Some((server, security)) = self.find_account(objects) else {
+            return AccountState::Gone;
+        };
+        if before.is_some_and(|(id, _)| id != server) {
+            return AccountState::Gone;
+        }
+        self.account = Some((server, security));
+        if before == self.account && changes.get(view::SECURITY, security).is_none() {
+            self.configured(changes, objects, now);
+            return AccountState::Same;
+        }
+        // For the next Register.
+        self.look_at(objects);
+        self.starts_over = self.is_wanted;
+        AccountState::Renewed
+    }
+
+    fn find_account(&self, objects: &mut dyn Objects) -> Option<(u16, u16)> {
+        let servers = bootstrap::servers(objects);
+        let mut servers = servers.iter();
+        let own = servers.find(|account| account.server_instance == self.server_instance)?;
+        Some((own.short_server_id, own.security_instance))
+    }
+
+    /// Looks at what a bootstrap server wrote. The server may observe that, or have lost the right to
+    /// what it observes.
+    pub(crate) fn configured(
+        &mut self,
+        changes: &Changes,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
+        self.objects_changed(objects, now);
+        let mut last = None;
+        for (path, _) in changes.iter() {
+            let Path::Instance(object, _) = path else {
+                continue;
+            };
+            if last.replace(object) != Some(object) {
+                self.values_changed(Path::Object(object), objects, now);
+            }
+        }
     }
 
     /// The same for what another server did.
@@ -1435,6 +1586,7 @@ impl<R: Random> Client<R> {
         let content = self.dispatcher.content(Path::Root, format, &nodes?);
         let content = content.map_err(SendValuesError::Encode)?;
         let mut request = request(RequestType::Post, &[SEND_PATH.to_vec()]);
+        self.destination.set_base(&mut request);
         for value in content
             .get_option(CoapOption::ContentFormat)
             .into_iter()
@@ -1450,7 +1602,7 @@ impl<R: Random> Client<R> {
         if !self.is_registered() {
             return Err(SendValuesError::NotRegistered);
         }
-        host::set(&mut request, self.host.as_deref());
+        self.destination.set_host(&mut request);
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);
@@ -1568,6 +1720,8 @@ impl<R: Random> Client<R> {
     ///
     /// A [`register`](Self::register) meanwhile calls it off, and there is neither event.
     pub fn deregister(&mut self, now: Duration) {
+        self.is_wanted = false;
+        self.starts_over = false;
         self.observations.clear();
         self.transfers.note_time(now);
         self.observations.stop(&mut self.transfers);
@@ -1617,6 +1771,14 @@ impl<R: Random> Client<R> {
         #[cfg(not(feature = "firmware-update"))]
         let _ = objects;
         mem::take(&mut self.touched)
+    }
+
+    /// Whether the client registers over the next connection, whatever it does now, because
+    /// [`bootstrapped`](Self::bootstrapped) gave [`AccountState::Renewed`] and there was none since. One
+    /// that has given up sends nothing until then. A caller whose next connection may fail calls
+    /// [`register`](Self::register) when it begins to make that.
+    pub fn starts_over(&self) -> bool {
+        self.starts_over
     }
 
     /// Whether the server has accepted a Register, and nothing says it has ended.
@@ -1819,6 +1981,17 @@ impl<R: Random> Client<R> {
         let from = self.active_at.saturating_add(stay);
         let until = self.poll_timeout();
         (until.is_none_or(|until| from < until)).then_some(Sleep { from, until })
+    }
+
+    /// Whether the client is registered and nothing is under way, with it or with an object. So nothing is
+    /// lost when the connection is replaced now, and the client is told so with
+    /// [`reconnected`](Self::reconnected). Whoever runs it asks this when a security context has
+    /// protected as much as its keys are good for (RFC 9325, section 4.4).
+    pub fn is_quiet(&self) -> bool {
+        matches!(self.state, State::Registered(_))
+            && self.waiting.is_empty()
+            && !self.observations.is_busy()
+            && self.transfers.is_settled()
     }
 
     /// Whether a request is outstanding that has left the device: the server has neither acknowledged
@@ -2717,7 +2890,13 @@ impl<R: Random> Client<R> {
         // Nothing is answered until the client is registered.
         self.end_registration();
         self.state = State::Registering { leaving };
-        let sent = match self.wanted.register_request() {
+        if !self
+            .destination
+            .knows(self.wanted.parameters.endpoint.as_deref())
+        {
+            return self.register_failed(Failure::NoName, leaving.is_some(), now);
+        }
+        let sent = match self.wanted.register_request(&self.destination) {
             Ok(request) => self.send(request, now),
             // `wanted` was checked.
             Err(_) => Err(SendError::Kind),
@@ -2756,7 +2935,7 @@ impl<R: Random> Client<R> {
 
     /// Sends the request that is pending from then on.
     fn send(&mut self, mut request: Packet, now: Duration) -> Result<(), SendError> {
-        host::set(&mut request, self.host.as_deref());
+        self.destination.set_host(&mut request);
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);
@@ -2814,22 +2993,26 @@ impl<R: Random> Client<R> {
 }
 
 impl Registration {
-    fn register_request(&self) -> Result<Packet, ParameterError> {
+    fn register_request(&self, destination: &Destination) -> Result<Packet, ParameterError> {
         let mut request = request(RequestType::Post, &[REGISTER_PATH.as_bytes().to_owned()]);
         self.parameters.write(&mut request)?;
+        destination.set_base(&mut request);
         set_objects(&mut request, &self.objects);
         Ok(request)
     }
 
-    /// Whether a Register can be sent.
-    fn check(&self) -> Result<(), RegistrationError> {
-        let mut request = self.register_request()?;
+    /// Whether a Register can be sent, to this server. The objects go in blocks if they have to.
+    fn check(
+        &self,
+        params: &blockwise::Params,
+        destination: &Destination,
+    ) -> Result<(), RegistrationError> {
+        let mut request = self.register_request(destination)?;
+        destination.set_host(&mut request);
         request.set_token([0; TOKEN_LENGTH].to_vec());
-        // The objects go in blocks if they have to.
-        request.payload.clear();
-        match request.to_bytes() {
-            Ok(_) => Ok(()),
-            Err(_) => Err(RegistrationError::TooLarge),
+        match params.check(request) {
+            Err(SendError::TooLarge) => Err(RegistrationError::TooLarge),
+            _ => Ok(()),
         }
     }
 }
@@ -2924,11 +3107,18 @@ impl Location {
     }
 }
 
-/// Whether it is a Register, and not an Update, which has the path of the registration.
+/// Whether it is a Register, and not an Update, which has the path of the registration and no version.
 pub(crate) fn is_register(packet: &Packet) -> bool {
     let path = packet.get_option(CoapOption::UriPath);
+    let mut query = packet
+        .get_option(CoapOption::UriQuery)
+        .into_iter()
+        .flatten();
     packet.header.code == MessageClass::Request(RequestType::Post)
-        && path.is_some_and(|path| path.iter().eq([REGISTER_PATH.as_bytes()]))
+        && path
+            .and_then(|path| path.back())
+            .is_some_and(|last| last == REGISTER_PATH.as_bytes())
+        && query.any(|parameter| parameter.starts_with(b"lwm2m="))
 }
 
 /// A confirmable request, as all of this interface are (LwM2M Transport 1.1, section 6.4).
@@ -3997,6 +4187,84 @@ mod tests {
         let client = Client::new(unnamed, &mut plain(""), Config::default(), random);
         let expected = RegistrationError::Parameter(ParameterError::Missing("ep"));
         assert_eq!(client.err(), Some(expected));
+    }
+
+    /// LwM2M Core 1.1.1, section 7.3.1.
+    #[test]
+    fn a_device_without_a_name_registers_only_over_dtls() {
+        type Random = fn(&mut [u8]);
+        type Tell = fn(&mut Client<Random>);
+        let tell: [(&str, bool, Tell); 7] = [
+            // Nobody has said that there is security.
+            ("nothing", false, |_| {}),
+            ("host", false, |client| client.set_server_host("a")),
+            ("coap", false, |client| client.set_server_uri("coap://a")),
+            ("coaps", true, |client| client.set_server_uri("coaps://a")),
+            ("secure", true, |client| client.set_secure(true)),
+            ("secure and host", true, |client| {
+                client.set_secure(true);
+                client.set_server_host("a");
+            }),
+            ("not secure", false, |client| {
+                client.set_server_uri("coaps://a");
+                client.set_secure(false);
+            }),
+        ];
+        for (what, is_sent, tell) in tell {
+            let mut unnamed = Register::new("dev", 300);
+            unnamed.endpoint = None;
+            let random: Random = |_| {};
+            let objects = &mut plain("</1/0>,</3/0>");
+            let mut client = Client::new(unnamed, objects, Config::default(), random).unwrap();
+            tell(&mut client);
+            client.register(START);
+            assert_eq!(client.poll_transmit(START).is_some(), is_sent, "{what}");
+            let failed = matches!(
+                client.poll_event(),
+                Some(Event::RegisterFailed {
+                    failure: Failure::NoName,
+                    ..
+                })
+            );
+            assert_eq!(failed, !is_sent, "{what}");
+        }
+    }
+
+    /// RFC 7252, section 4.6, and section 9.1 for the limit that a DTLS session may have.
+    #[test]
+    fn a_registration_with_no_room_for_the_smallest_block_is_an_error() {
+        let build = |limit| {
+            let mut config = Config::default();
+            config.transfers.limit_messages(limit);
+            let parameters = Register::new("a".repeat(200), 300);
+            let random: fn(&mut [u8]) = |_| {};
+            let objects = (100..200).fold("</1/0>,</3/0>".to_owned(), |list, id| {
+                format!("{list},</3/{id}>")
+            });
+            Client::new(parameters, &mut plain(&objects), config, random)
+        };
+        let least = (0..512).find(|limit| build(*limit).is_ok()).unwrap();
+        let error = build(least - 1).err();
+        assert_eq!(error, Some(RegistrationError::TooLarge));
+        let text = error.unwrap().to_string();
+        assert!(text.contains("smallest blocks"), "{text}");
+
+        // What the checked one sends is no longer, and is no error there.
+        let mut client = build(least).unwrap();
+        client.register(START);
+        let datagram = client.poll_transmit(START).unwrap();
+        assert_eq!(datagram.len(), least);
+        assert_eq!(client.poll_event(), None);
+
+        // The host is known only later, and has to fit too.
+        client.set_server_host("example.com");
+        let error = client.change(&Update::default(), START);
+        assert_eq!(error, Err(RegistrationError::TooLarge));
+        client.disconnected(START);
+        client.register(START);
+        let too_large = Failure::NotSent(SendError::TooLarge);
+        let failed = |event: &Event| matches!(event, Event::RegisterFailed { failure, .. } if *failure == too_large);
+        assert!(core::iter::from_fn(|| client.poll_event()).any(|event| failed(&event)));
     }
 
     #[test]

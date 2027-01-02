@@ -78,15 +78,16 @@ pub use changes::{Change, Changes};
 #[cfg(feature = "access-control")]
 use crate::access::Refused;
 use crate::{
-    Retry,
+    Retry, access,
     attempts::{Attempts, with_busy},
     bootstrap::{
         session::{Answer, Limits, Session},
         view::{HOLD_OFF, OSCORE, SECURITY, View},
     },
     client::{new_transfers, retry_when_too_fast, status},
-    dispatch, host,
+    dispatch,
     object::{self, Objects},
+    uri::Destination,
 };
 
 const TOKEN_LENGTH: usize = 8;
@@ -272,10 +273,9 @@ pub enum Event {
     /// The bootstrap is done, and the objects are as the bootstrap server wants them. It has no
     /// more rights.
     ///
-    /// A [`Client`](crate::Client) that is there from before has to look at the objects again
-    /// ([`Client::objects_changed`](crate::Client::objects_changed)), and has to be told of each
-    /// object in the changes ([`Client::values_changed`](crate::Client::values_changed)). If its server has no account
-    /// any more, or another, it is of no use.
+    /// Tell a [`Client`](crate::Client) that is there from before, with
+    /// [`Client::bootstrapped`](crate::Client::bootstrapped). That says whether it can go on, or
+    /// needs a new connection, or is of no use any more.
     ///
     /// After [`Bootstrap::store_first`] the objects are not that yet, and the server has no answer:
     /// the application calls [`Bootstrap::stored`] or [`Bootstrap::not_stored`] for that.
@@ -361,6 +361,9 @@ pub enum Failure {
     /// The Bootstrap-Request could not be sent. With [`SendError::TooFast`] it does not count as one
     /// of the attempts ([`Retry::count`]).
     NotSent(SendError),
+    /// The parameters have no endpoint name, and the URI of the bootstrap server is without security, so
+    /// the server could not know which device it is (LwM2M Core 1.1.1, section 7.3.1). Nothing was sent.
+    NoName,
     /// The block-wise transfer of the Bootstrap-Request, or of the response, could not go on,
     /// or the response was rejected.
     Transfer(blockwise::Failure),
@@ -374,6 +377,10 @@ pub enum Inconsistency {
     NoServer,
     /// There are more servers than [`Config::max_servers`].
     TooManyServers,
+    /// There are several servers, the bootstrap server not counted, and no Access Control object (2) among
+    /// the objects of the device, so that it can give them no rights. It can have only one then (LwM2M
+    /// Core 1.1.1, section 8). The object need not have instances.
+    NeedsAccessControl,
     /// There are accounts of several bootstrap servers.
     BootstrapServers,
     /// This instance of the Security or the Server object has no Short Server ID, has one that
@@ -467,6 +474,14 @@ pub fn servers(objects: &mut dyn Objects) -> Vec<ServerAccount> {
         changes: &changes,
     };
     session::server_accounts(&mut view).unwrap_or_default()
+}
+
+/// See [`access::can_have_several`].
+pub(crate) fn can_have_several(objects: &mut dyn Objects) -> bool {
+    access::can_have_several(&mut View {
+        objects,
+        changes: &Changes::default(),
+    })
 }
 
 /// Deletes the account of the bootstrap server, and returns what changed, for the application to
@@ -666,7 +681,7 @@ pub struct Bootstrap<R> {
     /// The instance of the Security object that is about the bootstrap server.
     account: u16,
     /// The Uri-Host option for that server.
-    host: Option<String>,
+    destination: Destination,
     events: VecDeque<Event>,
     store_first: bool,
     /// Whether the bootstrap server may start.
@@ -707,7 +722,7 @@ impl<R: Random> Bootstrap<R> {
             state: State::Idle,
             attempts: Attempts::first(),
             account: 0,
-            host: None,
+            destination: Destination::default(),
             events: VecDeque::new(),
             store_first: false,
             listens: false,
@@ -721,6 +736,12 @@ impl<R: Random> Bootstrap<R> {
             purge: None,
             look_at: None,
         })
+    }
+
+    /// Fills this from the source of randomness that it was made with, such as for the handshake of
+    /// the connection it is used on.
+    pub fn fill_random(&mut self, bytes: &mut [u8]) {
+        self.random.fill(bytes);
     }
 
     /// Leaves it to the caller to delete the account of the bootstrap server when its time is over
@@ -830,7 +851,9 @@ impl<R: Random> Bootstrap<R> {
     ///
     /// The server is the one that the connection is to, so have one, also while nothing is under
     /// way. The server only reaches the device over it. It has to be to the server in the objects,
-    /// with its credentials: call this again after making another when that account has changed.
+    /// with its credentials: call this again after making another when that account has changed. Over
+    /// DTLS each bootstrap needs a session of its own (LwM2M 1.0.2, section 5.2.5): make a new
+    /// connection after each, once its last answer need not be sent again.
     ///
     /// Such a bootstrap goes as any other, with the same events and limits. It begins with the first
     /// request that the device does. When it fails the device does not ask for another by itself, but
@@ -855,6 +878,11 @@ impl<R: Random> Bootstrap<R> {
         Ok(())
     }
 
+    /// Does not let the server start one any more, as it is not the one of the account now.
+    pub(crate) fn stop_listening(&mut self) {
+        self.listens = false;
+    }
+
     fn set_account(&mut self, account: u16, objects: &mut dyn Objects) {
         self.account = account;
         let mut view = View {
@@ -862,7 +890,7 @@ impl<R: Random> Bootstrap<R> {
             changes: &Changes::default(),
         };
         let uri = view.uri(account);
-        self.host = uri.and_then(|uri| host::option_for(host::host_of(&uri)));
+        self.destination = uri.map_or_else(Destination::default, |uri| Destination::of(&uri));
     }
 
     fn tell(&self, objects: &mut dyn Objects) {
@@ -889,6 +917,11 @@ impl<R: Random> Bootstrap<R> {
     /// When the bootstrap server may start, for another bootstrap that takes the place of this one.
     pub(crate) fn starts(&self) -> Starts {
         self.starts
+    }
+
+    /// From when on the bootstrap server may start.
+    pub(crate) fn starts_from(&self) -> Duration {
+        self.starts.from
     }
 
     pub(crate) fn set_starts(&mut self, starts: Starts) {
@@ -1132,13 +1165,17 @@ impl<R: Random> Bootstrap<R> {
 
     fn send_request(&mut self, now: Duration) {
         self.forget_refused();
+        if !(self.destination).knows(self.parameters.endpoint.as_deref()) {
+            return self.failed(Failure::NoName, now);
+        }
         let mut request = Packet::new();
         request.header.set_type(MessageType::Confirmable);
         request.header.code = MessageClass::Request(RequestType::Post);
         request.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
-        host::set(&mut request, self.host.as_deref());
+        self.destination.set_host(&mut request);
         // The parameters were checked.
         let _ = self.parameters.write(&mut request, self.config.version);
+        self.destination.set_base(&mut request);
         let mut token = [0; TOKEN_LENGTH];
         self.random.fill(&mut token);
         request.set_token(token.to_vec());
@@ -1433,8 +1470,8 @@ impl<R: Random> Bootstrap<R> {
     }
 }
 
-/// The instance of the Security object that is about the bootstrap server.
-pub(crate) fn first_account(objects: &mut dyn Objects) -> Option<u16> {
+/// The instance of the Security object (0) that is about the bootstrap server, if there is one.
+pub fn first_account(objects: &mut dyn Objects) -> Option<u16> {
     let mut view = View {
         objects,
         changes: &Changes::default(),

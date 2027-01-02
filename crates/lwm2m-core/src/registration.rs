@@ -680,6 +680,17 @@ mod tests {
         assert_eq!(Register::read(&packet), Ok(Register::new("a", 1)));
         packet.add_option(CoapOption::UriQuery, b"sms=\xFF".to_vec());
         assert_eq!(Register::read(&packet), Err(Invalid("sms")));
+
+        // LwM2M Core 1.1.1, section 6.2.2.
+        let mut packet = request(&["lt=2", "Qx", "ep=b", "", "="]);
+        packet.add_option(CoapOption::UriQuery, b"x=\xFF".to_vec());
+        let expected = Update {
+            lifetime: Some(2),
+            ..Update::default()
+        };
+        assert_eq!(Update::read(&packet, V1_1), Ok(expected));
+        packet.add_option(CoapOption::UriQuery, b"b=\xFF".to_vec());
+        assert_eq!(Update::read(&packet, V1_1), Err(Invalid("b")));
     }
 
     #[test]

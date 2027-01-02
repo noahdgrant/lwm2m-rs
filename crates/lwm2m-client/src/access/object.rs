@@ -10,7 +10,7 @@ use super::Right;
 use crate::{
     bootstrap::{Change, view::ACCESS_CONTROL},
     later::Request,
-    object::{CanWrite, Contents, Definition, Error, Object, Resource, Values},
+    object::{CanWrite, Contents, Definition, Error, Object, Resource, Values, by_id},
     objects::configured,
 };
 
@@ -295,7 +295,7 @@ impl AccessControlInstance {
     /// What [`read`](Self::read) reads.
     pub(crate) fn values(&self) -> Values {
         let number = |number: u16| Contents::from(i64::from(number));
-        let mut values = Values::from([
+        let mut values = by_id([
             (0, number(self.object)),
             (1, number(self.instance)),
             (3, number(self.owner)),

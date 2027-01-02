@@ -2,7 +2,8 @@
 //! board is registered, and the blue one is an IPSO Light Control (3311) for the server.
 //!
 //! It gets its address with DHCP. The server's is `LWM2M_SERVER` when this is built. With the feature
-//! `bootstrap` that is a bootstrap server, which gives the board up to two others.
+//! `bootstrap` that is a bootstrap server, which gives the board up to two others. With the feature
+//! `dtls` the board has a key for it: `LWM2M_IDENTITY` and `LWM2M_KEY`, in hex.
 
 #![no_std]
 #![no_main]
@@ -148,11 +149,42 @@ mod client {
 
     #[global_allocator]
     static HEAP: Heap = Heap::empty();
-    #[cfg(not(feature = "bootstrap"))]
-    const HEAP_SIZE: usize = 64 * 1024;
-    /// For two servers and the bootstrap server.
-    #[cfg(feature = "bootstrap")]
-    const HEAP_SIZE: usize = 128 * 1024;
+    /// With `bootstrap` it is for two servers and the bootstrap server. The README says what was
+    /// measured.
+    const HEAP_SIZE: usize = match (cfg!(feature = "bootstrap"), cfg!(feature = "dtls")) {
+        (true, true) => 152 * 1024,
+        (true, false) => 128 * 1024,
+        (false, true) => 80 * 1024,
+        (false, false) => 64 * 1024,
+    };
+
+    /// The identity and the key of the board. A product has one of its own in each device, where
+    /// nobody can read it. This one is in the README of the repository, so everyone knows it.
+    #[cfg(feature = "dtls")]
+    pub fn credentials() -> (&'static str, alloc::vec::Vec<u8>) {
+        let identity = option_env!("LWM2M_IDENTITY").unwrap_or("my-device");
+        let key = option_env!("LWM2M_KEY").unwrap_or("000102030405060708090a0b0c0d0e0f");
+        let digit = |digit: &u8| char::from(*digit).to_digit(16);
+        let byte = |digits: &[u8]| match digits {
+            [high, low] => u8::try_from(digit(high)? * 16 + digit(low)?).ok(),
+            _ => None,
+        };
+        let key: Option<_> = key.as_bytes().chunks(2).map(byte).collect();
+        (identity, key.expect("LWM2M_KEY is in hex"))
+    }
+
+    /// The endpoint name.
+    #[cfg(not(feature = "dtls"))]
+    pub fn name() -> &'static str {
+        embassy_stm32::uid::uid_hex()
+    }
+
+    /// The endpoint name, which is the identity of the key too: a server compares them (LwM2M
+    /// Transport 1.1, section 5.2.6).
+    #[cfg(feature = "dtls")]
+    pub fn name() -> &'static str {
+        credentials().0
+    }
 
     const LIGHT: Definition<'static> = Definition::new(
         3311,
@@ -251,15 +283,26 @@ mod one_server {
 
     use embassy_futures::join::join;
     use embassy_net::Stack;
-    use embassy_stm32::{gpio::Output, uid};
+    use embassy_stm32::gpio::Output;
     use lwm2m_client::objects::{Device, Server};
     use lwm2m_core::{random::Random, registration::Register};
-    use lwm2m_embassy::{Buffers, Client, default_client_config};
+    use lwm2m_embassy::{Buffers, Client, Remote, default_client_config};
     use static_cell::ConstStaticCell;
 
-    use super::client::Light;
+    use super::client::{Light, name};
 
-    const PORT: u16 = 5683;
+    #[cfg(not(feature = "dtls"))]
+    fn remote(server: Ipv4Addr) -> Remote {
+        (server, 5683).into()
+    }
+
+    #[cfg(feature = "dtls")]
+    fn remote(server: Ipv4Addr) -> Remote {
+        let (identity, key) = super::client::credentials();
+        let key = lwm2m_embassy::PreSharedKey::new(identity, key);
+        Remote::secure((server, 5684), key.expect("the key has 1 to 256 bytes"))
+    }
+
     /// In seconds.
     const LIFETIME: u32 = 300;
 
@@ -273,7 +316,7 @@ mod one_server {
         static BUFFERS: ConstStaticCell<Buffers> = ConstStaticCell::new(Buffers::new());
         // Every device has to have the Server and the Device object.
         let objects = (Server::new(1, LIFETIME), Device::default(), light);
-        let parameters = Register::new(uid::uid_hex(), LIFETIME);
+        let parameters = Register::new(name(), LIFETIME);
         let client = Client::new(parameters, objects, default_client_config(), random)
             .expect("the registration can be sent");
         client.register();
@@ -284,7 +327,7 @@ mod one_server {
                 registered.set_level(client.is_registered().into());
             }
         };
-        join(client.run(stack, (server, PORT), BUFFERS.take()), show).await;
+        join(client.run(stack, remote(server), BUFFERS.take()), show).await;
     }
 }
 
@@ -299,28 +342,49 @@ mod endpoint {
 
     use alloc::format;
     use embassy_futures::join::join;
-    use embassy_net::{IpEndpoint, Stack};
-    use embassy_stm32::{gpio::Output, uid};
+    use embassy_net::Stack;
+    use embassy_stm32::gpio::Output;
     use lwm2m_client::objects::{Credentials, Device, Security, SecurityAccount, Server};
     use lwm2m_core::{random::Random, registration::Register};
-    use lwm2m_embassy::{Endpoint, EndpointBuffers, coap_server, default_endpoint_config};
+    #[cfg(feature = "dtls")]
+    use lwm2m_embassy::coaps_server;
+    use lwm2m_embassy::{Endpoint, EndpointBuffers, Remote, coap_server, default_endpoint_config};
     use static_cell::ConstStaticCell;
 
-    use super::client::Light;
+    use super::client::{Light, name};
 
     /// One for the bootstrap server, and one for each of two others.
     pub const SOCKETS: usize = 3;
-    const PORT: u16 = 5783;
 
     type Objects = (Security, Server, Device, Light);
 
     /// This board asks no name server.
-    fn address(objects: &Objects, instance: u16) -> Option<IpEndpoint> {
-        let (host, port) = coap_server(objects.0.accounts.get(&instance)?)?;
-        match host.parse().ok()? {
-            IpAddr::V4(address) => Some((address, port).into()),
+    fn address(objects: &Objects, instance: u16) -> Option<Remote> {
+        let account = objects.0.accounts.get(&instance)?;
+        let parse = |host: &str| match host.parse().ok()? {
+            IpAddr::V4(address) => Some(address),
             IpAddr::V6(_) => None,
+        };
+        #[cfg(feature = "dtls")]
+        if let Some((host, port, key)) = coaps_server(account) {
+            return Some(Remote::secure((parse(&host)?, port), key));
         }
+        let (host, port) = coap_server(account)?;
+        Some((parse(&host)?, port).into())
+    }
+
+    /// What the board has from the factory.
+    #[cfg(not(feature = "dtls"))]
+    fn bootstrap_server(server: Ipv4Addr) -> SecurityAccount {
+        SecurityAccount::bootstrap(format!("coap://{server}:5783"), Credentials::None)
+    }
+
+    #[cfg(feature = "dtls")]
+    fn bootstrap_server(server: Ipv4Addr) -> SecurityAccount {
+        let (identity, key) = super::client::credentials();
+        let identity = identity.into();
+        let key = Credentials::PreSharedKey { identity, key };
+        SecurityAccount::bootstrap(format!("coaps://{server}:5784"), key)
     }
 
     pub async fn run(
@@ -332,15 +396,13 @@ mod endpoint {
     ) {
         static BUFFERS: ConstStaticCell<EndpointBuffers<SOCKETS>> =
             ConstStaticCell::new(EndpointBuffers::new());
-        // What the board has from the factory.
-        let uri = format!("coap://{server}:{PORT}");
-        let account = SecurityAccount::bootstrap(uri, Credentials::None);
+        let account = bootstrap_server(server);
         let mut servers = Server::default();
         servers.can_bootstrap = true;
         let objects = (Security::new(account), servers, Device::default(), light);
 
         // Each server has a lifetime of its own.
-        let parameters = Register::new(uid::uid_hex(), 300);
+        let parameters = Register::new(name(), 300);
         let config = default_endpoint_config();
         let endpoint = Endpoint::<_, _, SOCKETS>::new(parameters, objects, config, random)
             .expect("the registration can be sent");

@@ -292,7 +292,7 @@ impl<C: Connector> Bootstrap<C> {
                         }
                     }
                     // The Bootstrap-Request is sent again once there is a connection.
-                    Link::Down => link.connect(&self.connector),
+                    Link::Down => link.connect(&self.connector, self.config.version),
                     Link::Connecting(_) => {}
                 }
                 machine.not_sent(&datagram);
@@ -309,6 +309,8 @@ impl<C: Connector> Bootstrap<C> {
                 }
             }
 
+            let forget_at = self.connector.forget_old().map(|at| clock.time(at));
+            let timeout = machine.poll_timeout().into_iter().chain(forget_at).min();
             tokio::select! {
                 incoming = link.next(&mut buffer) => {
                     let now = clock.now();
@@ -325,12 +327,14 @@ impl<C: Connector> Bootstrap<C> {
                             let datagram = buffer.get(..length).unwrap_or_default();
                             machine.receive(datagram, objects, now);
                         }
+                        // The bootstrap server has no instance of the Server object to note it in.
+                        Incoming::Alert(_) => {}
                         Incoming::Failed(error) => {
                             let has_moved = link.has_moved(&error);
                             link = Link::Down;
                             if has_moved {
                                 has_new_address = true;
-                                link.connect(&self.connector);
+                                link.connect(&self.connector, self.config.version);
                             } else if mem::take(&mut is_connected) {
                                 machine.disconnected(now);
                             }
@@ -341,7 +345,7 @@ impl<C: Connector> Bootstrap<C> {
                         }
                     }
                 }
-                () = clock.wait_until(machine.poll_timeout()) => {}
+                () = clock.wait_until(timeout) => {}
             }
             let now = clock.now();
             if machine.poll_timeout().is_some_and(|at| at <= now) {
@@ -413,6 +417,7 @@ impl<C: Connection> FinishAnswer<C> {
                         let datagram = buffer.get(..length).unwrap_or_default();
                         self.machine.receive(datagram, &mut objects, self.clock.now());
                     }
+                    Incoming::Alert(_) => {}
                     _ => return,
                 },
                 () = self.clock.wait_until(Some(end)) => return,

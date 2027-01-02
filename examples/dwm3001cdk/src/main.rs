@@ -49,8 +49,11 @@ const BOARDS_MAC: [u8; 6] = [2, 0, 0, 0, 0x77, 2];
 /// Starts again, as nobody may be near to do it.
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    // Only where: with the messages of all panics it does not fit into the flash with DTLS.
     #[cfg(feature = "soak")]
-    soak::remember(format_args!("{_info}"));
+    if let Some(place) = _info.location() {
+        soak::remember(format_args!("panic at {place}"));
+    }
     cortex_m::peripheral::SCB::sys_reset()
 }
 

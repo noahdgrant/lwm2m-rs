@@ -768,6 +768,18 @@ fn thresholds_and_steps_decide_what_is_a_change() {
     peer.observe("/3300/0/0", None, b"t");
     peer.set(20.5);
     assert_eq!(peer.value(), "20.5");
+
+    // Nor when twice the step does not fit between the two. 10 more is a step, and 1 is none.
+    for (step, notified) in [(4, 0), (5, 1), (10, 1)] {
+        let mut peer = Peer::new();
+        for attribute in ["lt=20".into(), "gt=30".into(), format!("st={step}")] {
+            peer.write_attributes(&format!("/3300/0/0?{attribute}"));
+        }
+        peer.meter().value = 25.0;
+        peer.observe("/3300/0/0", None, b"t");
+        peer.set(26.0);
+        assert_eq!(peer.sent().len(), notified, "{step}");
+    }
 }
 
 #[test]

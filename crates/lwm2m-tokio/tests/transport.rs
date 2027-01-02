@@ -1,9 +1,10 @@
 //! The drivers over transports that fail, with time that passes only when nothing else happens.
 
-use std::{collections::VecDeque, io, sync::Mutex, time::Duration};
+use std::{collections::VecDeque, io, pin::pin, sync::Mutex, time::Duration};
 
 use lwm2m_client::{
     Event as Said, Failure,
+    endpoint::Config as EndpointConfig,
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
@@ -13,12 +14,12 @@ use lwm2m_core::{
     },
     data::{DataFormat, Node},
     path::Path,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
 };
 use lwm2m_server::{AnyNameFromAnywhere, Config, Event};
 use lwm2m_tokio::{
     AccessNotChosen, Bootstrap, Client, ClientError, ClientEvent, Connection, Connector, Endpoint,
-    EndpointEvent, Server, ServerTransport,
+    EndpointEvent, Server, ServerTransport, default_bootstrap_config,
 };
 use tokio::{
     sync::{broadcast, mpsc},
@@ -118,7 +119,7 @@ struct Script(Mutex<VecDeque<Option<Pipe>>>);
 impl Connector for Script {
     type Connection = Pipe;
 
-    async fn connect(&self) -> io::Result<Pipe> {
+    async fn connect(&self, _: ProtocolVersion) -> io::Result<Pipe> {
         let next = self.0.lock().unwrap().pop_front().flatten();
         let next = next.ok_or(io::ErrorKind::HostUnreachable)?;
         tokio::time::sleep_until(next.opens_at).await;
@@ -541,7 +542,7 @@ struct Fickle;
 impl Connector for Fickle {
     type Connection = Pipe;
 
-    async fn connect(&self) -> io::Result<Pipe> {
+    async fn connect(&self, _: ProtocolVersion) -> io::Result<Pipe> {
         let (pipe, mut server) = pipe();
         tokio::spawn(async move { server.accept().await });
         Ok(pipe)
@@ -567,6 +568,68 @@ async fn a_server_that_ends_each_connection_once_registered_is_tried_less_and_le
     assert!((11..=12).contains(&registered), "{registered} times");
 }
 
+/// Notes for which version of LwM2M it is to connect, and never does.
+struct Versions(mpsc::UnboundedSender<ProtocolVersion>);
+
+impl Connector for Versions {
+    type Connection = Pipe;
+
+    async fn connect(&self, version: ProtocolVersion) -> io::Result<Pipe> {
+        let _ = self.0.send(version);
+        Err(io::ErrorKind::HostUnreachable.into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connector_is_told_which_version_of_lwm2m_the_client_has() {
+    for version in [ProtocolVersion::V1_0, ProtocolVersion::V1_1] {
+        let mut parameters = Register::new("device", 300);
+        parameters.version = version;
+        let (note, mut noted) = mpsc::unbounded_channel();
+        let (client, driver) = Client::new(Versions(note), parameters.clone(), objects()).unwrap();
+        tokio::spawn(driver.run());
+        client.register().await.unwrap();
+        // Also when it tries again.
+        for _ in 0..3 {
+            assert_eq!(noted.recv().await, Some(version));
+        }
+
+        let account = SecurityAccount::bootstrap("coap://192.0.2.1", Credentials::None);
+        let mut objects = (Security::new(account),);
+        let mut config = default_bootstrap_config();
+        config.version = version;
+        let (note, mut noted) = mpsc::unbounded_channel();
+        let request = BootstrapRequest::new("device");
+        let bootstrap = Bootstrap::with_config(Versions(note), request, config).unwrap();
+        let mut run = pin!(bootstrap.run(&mut objects));
+        for _ in 0..3 {
+            tokio::select! {
+                _ = &mut run => panic!("it goes on without a connection"),
+                told = noted.recv() => assert_eq!(told, Some(version)),
+            }
+        }
+
+        let account = SecurityAccount::server(1, "coap://192.0.2.1", Credentials::None);
+        let (note, mut noted) = mpsc::unbounded_channel();
+        let (endpoint, driver) = Endpoint::new(
+            move |_: &_, _| Ok::<_, io::Error>(Versions(note.clone())),
+            parameters,
+            (
+                Security::new(account),
+                ServerObject::new(1, 300),
+                Device::default(),
+            ),
+            EndpointConfig::default(),
+        )
+        .unwrap();
+        tokio::spawn(driver.run());
+        endpoint.start().await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(noted.recv().await, Some(version));
+        }
+    }
+}
+
 /// Makes connections that end once something was sent.
 struct Refusing;
 
@@ -577,7 +640,7 @@ struct Refused {
 impl Connector for Refusing {
     type Connection = Refused;
 
-    async fn connect(&self) -> io::Result<Refused> {
+    async fn connect(&self, _: ProtocolVersion) -> io::Result<Refused> {
         Ok(Refused { sent: false })
     }
 }

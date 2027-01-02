@@ -17,6 +17,7 @@ pub mod bootstrap;
 mod model;
 mod observation;
 mod pending;
+mod probed;
 mod registry;
 mod request;
 mod server;

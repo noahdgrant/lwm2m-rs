@@ -17,7 +17,7 @@ use lwm2m_core::{
     status::{StatusCode, max_age, retry_after},
 };
 
-use crate::{ObservationId, Registration};
+use crate::{ObservationId, Registration, registry::Protocols};
 
 /// The CoAP Content-Format number of CoRE Link Format.
 pub(crate) const LINK_FORMAT: u16 = 40;
@@ -213,6 +213,24 @@ impl Request {
         self.timeout
     }
 
+    /// Each Package URI of the Firmware Update object that it writes (`/5/0/1`).
+    fn package_uris(&self) -> impl Iterator<Item = &str> {
+        let nodes = match &self.operation {
+            Operation::Write(_, nodes)
+            | Operation::Update(_, nodes)
+            | Operation::Create(_, nodes)
+            | Operation::CreateUnnumbered(_, nodes)
+            | Operation::WriteComposite(nodes) => &nodes[..],
+            _ => &[],
+        };
+        nodes
+            .iter()
+            .filter_map(|node| match (node.path, &node.value) {
+                (Path::Resource(5, _, 1), Value::String(uri)) => Some(uri.as_str()),
+                _ => None,
+            })
+    }
+
     /// The message, without a token, and how to read its answer.
     pub(crate) fn encode<A>(
         &self,
@@ -221,6 +239,11 @@ impl Request {
         let path = self.operation.path();
         if !path.is_valid() {
             return Err(RequestError::Path(path));
+        }
+        if let Some(protocols) = registration.protocols
+            && !self.package_uris().all(|uri| protocols.allow(uri))
+        {
+            return Err(RequestError::Protocol);
         }
         let root = registration.objects.alternate_path();
         let message = |method, path| message(method, root, path);
@@ -232,7 +255,10 @@ impl Request {
                 if let Some(format) = self.format {
                     set_number(&mut packet, CoapOption::Accept, format.content_format());
                 }
-                Ok((packet, Expected::Nodes(*path, self.format)))
+                Ok((
+                    packet,
+                    Expected::Nodes(*path, self.format, Protocols::asked(&[*path])),
+                ))
             }
             Operation::Discover(path) => {
                 not_root(path)?;
@@ -334,7 +360,10 @@ impl Request {
                 let number = format.content_format();
                 set_number(&mut packet, CoapOption::ContentFormat, number);
                 set_number(&mut packet, CoapOption::Accept, number);
-                Ok((packet, Expected::Nodes(Path::Root, Some(format))))
+                Ok((
+                    packet,
+                    Expected::Nodes(Path::Root, Some(format), Protocols::asked(paths)),
+                ))
             }
             Operation::WriteComposite(nodes) => {
                 if nodes.is_empty() {
@@ -586,6 +615,11 @@ pub enum RequestError {
     Arguments,
     /// The attributes cannot be written.
     Attributes(AttributeError),
+    /// It writes a Package URI (`/5/0/1`) with a protocol that the device does not have, as its answer to
+    /// a Read or an Observe of `/5/0/8`, or of what is above it, has said since it registered. A server
+    /// must not send it that (LwM2M Core 1.1.1, appendix E.6). Until the device has said it, nothing is
+    /// known.
+    Protocol,
     /// The message cannot be sent.
     NotSent(SendError),
     /// There was no answer in time. The device may have acted on the request, or may still. It may also
@@ -673,6 +707,9 @@ impl fmt::Display for RequestError {
             Self::Encode(error) => error.fmt(f),
             Self::Arguments => f.write_str("the arguments are malformed"),
             Self::Attributes(error) => error.fmt(f),
+            Self::Protocol => {
+                f.write_str("the device cannot fetch a package with the protocol of this URI")
+            }
             Self::NotSent(error) => error.fmt(f),
             Self::Asleep => f.write_str("the device slept, and the request was not sent"),
             Self::TimedOut => f.write_str("the device did not answer in time"),
@@ -739,8 +776,9 @@ pub(crate) fn diagnostic(response: &Packet) -> String {
 /// What the answer to a request is when it succeeds.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Expected {
-    /// Those at a path, in the format that was asked for, if one was.
-    Nodes(Path, Option<DataFormat>),
+    /// Those at a path, in the format that was asked for, if one was. Last is the path in the request that
+    /// has the [`Protocols`] of the device, if one has them.
+    Nodes(Path, Option<DataFormat>, Option<Path>),
     Links,
     /// An instance of this object.
     Created(u16),
@@ -800,7 +838,7 @@ impl Expected {
         let format = packet.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
         let format = format.and_then(Result::ok).map(|format| format.0);
         let content = match self {
-            Self::Nodes(path, asked) => {
+            Self::Nodes(path, asked, _) => {
                 let known = match format {
                     Some(number) => DataFormat::from_content_format(number),
                     None => asked,

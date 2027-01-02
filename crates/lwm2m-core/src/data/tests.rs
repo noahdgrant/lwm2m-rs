@@ -1005,8 +1005,8 @@ fn what_a_format_cannot_hold_is_not_written_and_the_error_says_where() {
     let two = node("/3/0/10", Value::Integer(1));
     let instance = node("/3/0/9/0", Value::Integer(1));
     let nan = node("/3/0/9", Value::Float(f64::NAN));
-    // Nothing after the comma (RFC 6690, section 2).
-    let no_links = node("/3/0/9", Value::CoreLink("</3>,".into()));
+    // A space after the comma (RFC 6690, section 2), which is read all the same.
+    let no_links = node("/3/0/9", Value::CoreLink("</3>, </1>".into()));
     let late = timed("/3/0/9", 5.0, Value::Integer(1));
     let never = timed("/3/0/9", f64::INFINITY, Value::Integer(1));
     let object = node("/3/0", Value::Integer(1));
@@ -1724,4 +1724,22 @@ fn an_age_is_a_time_in_whole_256ths() {
     let now = time(Duration::from_millis(1)).unwrap();
     assert!(now == 0.0 && now.is_sign_positive());
     assert!(time(Duration::MAX).is_some_and(f64::is_finite));
+}
+
+/// RFC 8428, section 4.5.3.
+#[test]
+fn a_time_is_relative_to_now_below_2_to_the_28() {
+    const NOW: f64 = 1_700_000_000.0;
+    let value = Node::new(Path::Resource(3300, 0, 5700), 1.0.into());
+    assert_eq!(value.unix_time(NOW), NOW);
+    for (time, expected) in [
+        (0.0, NOW),
+        (-2.5, NOW - 2.5),
+        (268_435_455.0, NOW + 268_435_455.0),
+        (268_435_456.0, 268_435_456.0),
+        (1_600_000_000.0, 1_600_000_000.0),
+    ] {
+        let value = value.clone().with_time(time);
+        assert_eq!(value.unix_time(NOW), expected, "{time}");
+    }
 }

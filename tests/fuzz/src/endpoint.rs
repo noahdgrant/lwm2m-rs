@@ -27,7 +27,9 @@ use lwm2m_client::{
     Values,
     bootstrap::{self, Change, Inconsistency, StoredError},
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
-    objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
+    objects::{
+        AccessControl, Credentials, Device, Security, SecurityAccount, Server, ServerInstance,
+    },
 };
 use lwm2m_core::{
     blockwise::Params,
@@ -206,7 +208,7 @@ impl Object for Large {
 
 struct End {
     endpoint: Endpoint<Shared>,
-    objects: (Security, Server, Device, Large),
+    objects: (Security, Server, Device, Large, AccessControl),
 }
 
 /// How the servers are in a case of more than ten days. Each has its limit for the bootstraps that
@@ -555,6 +557,7 @@ fn run(case: &mut Case) {
         Server::default(),
         Device::default(),
         Large::default(),
+        AccessControl::default(),
     );
     objects.1.can_bootstrap = style.map_or(rng.percent(70), |style| style == Style::Eager);
     if style.is_some() || rng.percent(85) {
@@ -706,12 +709,19 @@ impl Sim {
                 // with is the same message, and counts from when it was first sent.
                 if rng.percent(50) {
                     self.connected.remove(&peer);
-                    self.forget_outstanding(peer, true);
                     let End { endpoint, objects } = &mut self.device;
                     if rng.percent(50) {
                         endpoint.alert_received(peer, alert(rng), objects, self.now);
                     }
+                    if rng.percent(50) {
+                        endpoint.alert_noted(peer, alert(rng), objects, self.now);
+                    }
+                    self.forget_outstanding(peer, true);
+                    let End { endpoint, objects } = &mut self.device;
                     endpoint.disconnected(peer, objects, self.now);
+                } else if rng.percent(50) {
+                    let End { endpoint, objects } = &mut self.device;
+                    endpoint.alert_noted(peer, alert(rng), objects, self.now);
                 } else {
                     self.forget_outstanding(peer, false);
                     let End { endpoint, objects } = &mut self.device;
@@ -1203,12 +1213,13 @@ impl Sim {
             Answers::Nothing => return,
             Answers::HangUp => {
                 self.connected.remove(&peer);
-                self.forget_outstanding(peer, true);
                 let End { endpoint, objects } = &mut self.device;
                 if case.rng.percent(50) {
                     case.count("ended with an alert");
                     endpoint.alert_received(peer, alert(&mut case.rng), objects, self.now);
                 }
+                self.forget_outstanding(peer, true);
+                let End { endpoint, objects } = &mut self.device;
                 return endpoint.disconnected(peer, objects, self.now);
             }
             Answers::Accept => match method {

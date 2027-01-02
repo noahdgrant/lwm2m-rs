@@ -1570,6 +1570,32 @@ fn an_instance_is_created_and_the_server_told_of_it() {
     assert_eq!(peer.post("/3311", TLV, &new), "5.03");
 }
 
+/// LwM2M Core 1.1.1, section 8.2.3.
+#[test]
+fn a_create_ignores_what_it_has_for_read_only_resources_whatever_it_is() {
+    for (payload, expected) in [
+        // Of another type, there twice, with an instance, and for later.
+        (r#"{"n":"8","vs":"much"}"#, "2.01"),
+        (r#"{"n":"8","v":1},{"n":"8","v":2}"#, "2.01"),
+        (r#"{"n":"8/0","v":1}"#, "2.01"),
+        (r#"{"n":"8","v":1,"t":5}"#, "2.01"),
+        // One that can be written is checked as before, and SenML has to be right.
+        (r#"{"n":"2","vs":"much"}"#, "4.00"),
+        (r#"{"n":"2","v":1,"t":5}"#, "4.00"),
+        (r#"{"n":"8"}"#, "4.00"),
+    ] {
+        let mut peer = Peer::new(objects());
+        let json = format!(r#"[{{"bn":"/3311/7/","n":"1","vb":true}},{payload}]"#);
+        assert_eq!(peer.post("/3311", JSON, &json), expected, "{payload}");
+        let created = peer.objects.2.lights.get(&7);
+        let lamp = Lamp {
+            on: true,
+            ..Lamp::default()
+        };
+        assert_eq!(created, (expected == "2.01").then_some(&lamp), "{payload}");
+    }
+}
+
 #[test]
 fn a_create_that_is_wrong_creates_nothing() {
     let mut peer = Peer::new(objects());
@@ -1589,9 +1615,11 @@ fn a_create_that_is_wrong_creates_nothing() {
         ("/3311", TLV, "1".into(), "4.00"),
         ("/3311", JSON_1_0, "{}".into(), "4.15"),
         ("/3311", JSON, two(r#"{"n":"/3311/8/2","v":101}"#), "4.00"),
-        ("/3", JSON, "[]".into(), "4.00"),
-        ("/3", JSON, r#"[{"n":"/3/1/14","vs":""}]"#.into(), "4.00"),
+        ("/3", JSON, r#"[{"n":"/3/0/14","vs":""}]"#.into(), "4.00"),
         ("/1", JSON, "[]".into(), "4.00"),
+        // An object that has its only instance (LwM2M Transport 1.1.1, table 6.7.-3).
+        ("/3", JSON, "[]".into(), "4.05"),
+        ("/3", JSON, r#"[{"n":"/3/1/14","vs":""}]"#.into(), "4.05"),
         ("/9", JSON, "[]".into(), "4.04"),
         ("/", JSON, "[]".into(), "4.05"),
     ] {
@@ -1780,6 +1808,39 @@ fn a_request_with_too_many_values_is_refused() {
         let request = with_payload(method, uri, 11542, &payload);
         assert_eq!(code(&peer.ask(request)), "4.13", "{method:?} {uri}");
     }
+}
+
+/// So that a new DTLS session loses nothing (RFC 9325, section 4.4).
+#[test]
+fn a_client_is_quiet_when_it_is_registered_and_nothing_is_under_way() {
+    let mut peer = Peer::new(objects());
+    assert!(peer.client.is_quiet());
+    peer.objects.2.busy = true;
+    let read = peer.begin(request(RequestType::Get, "/3311/0/2"));
+    assert!(!peer.client.is_quiet(), "an object has to answer");
+    let ticket = peer.objects.2.reads.remove(0);
+    peer.answer(ticket, Ok(55.into()));
+    assert!(!peer.client.is_quiet(), "the answer has to be sent");
+    peer.later(&read);
+    assert!(peer.client.is_quiet());
+    for is_register in [false, true] {
+        match is_register {
+            true => peer.client.register(NOW),
+            false => peer.client.update(NOW),
+        }
+        let sent = peer.sent().unwrap();
+        assert!(!peer.client.is_quiet());
+        let code = match is_register {
+            true => ResponseType::Created,
+            false => ResponseType::Changed,
+        };
+        peer.accept(&sent, code);
+        assert!(peer.client.is_quiet());
+    }
+    peer.client.deregister(NOW);
+    let deregister = peer.sent().unwrap();
+    peer.accept(&deregister, ResponseType::Deleted);
+    assert!(!peer.client.is_quiet(), "it is not registered");
 }
 
 #[test]
@@ -2304,6 +2365,18 @@ fn a_post_without_a_format_is_an_execute() {
     }
 }
 
+/// A Write is a PUT or a POST, also of a resource and of one of its instances (LwM2M Transport 1.1.1,
+/// table 6.4.4.-1).
+#[test]
+fn a_post_of_a_value_with_its_format_is_a_write() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.post("/1/0/1", TEXT, "240"), "2.04");
+    assert_eq!(text(&peer.get("/1/0/1")), "240");
+    assert_eq!(peer.post("/3311/0/3/4", TEXT, "green"), "2.04");
+    assert_eq!(text(&peer.get("/3311/0/3/4")), "green");
+    assert_eq!(text(&peer.get("/3311/0/3/0")), "red");
+}
+
 #[test]
 fn an_object_knows_which_server_asks() {
     let read = |request: &mut Request<Contents>| match request.server() {
@@ -2744,12 +2817,15 @@ fn queue_mode_of_1_0_that_the_server_object_does_not_have_is_an_error() {
 
 #[test]
 fn the_server_triggers_an_update() {
-    let mut peer = Peer::new(objects());
-    assert_eq!(peer.execute("/1/0/8", ""), "2.04");
-    let update = peer.sent().unwrap();
-    assert_eq!(options(&update, CoapOption::UriPath), ["rd"]);
-    assert!(update.get_option(CoapOption::UriQuery).is_none());
-    assert!(update.payload.is_empty());
+    // The argument names a binding, and another than UDP is not there (section 6.2.1.2).
+    for argument in ["", "0='U'", "0='T'"] {
+        let mut peer = Peer::new(objects());
+        assert_eq!(peer.execute("/1/0/8", argument), "2.04");
+        let update = peer.sent().unwrap();
+        assert_eq!(options(&update, CoapOption::UriPath), ["rd"]);
+        assert!(update.get_option(CoapOption::UriQuery).is_none());
+        assert!(update.payload.is_empty());
+    }
 }
 
 /// Has the server trigger an Update with a request that is not confirmable, and takes its answer.
@@ -3006,6 +3082,46 @@ fn only_the_instance_of_this_server_is_about_its_registration() {
     assert_eq!(options(&update, CoapOption::UriQuery), ["lt=60"]);
 }
 
+/// RFC 6690, section 4.
+#[test]
+fn a_server_finds_what_the_device_has_at_the_well_known_path() {
+    for (root, prefix) in [(None, ""), (Some("/a"), "/a")] {
+        let mut config = Config::default();
+        config.alternate_path = root.map(|root| root.parse().unwrap());
+        let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+        // There are no filters, and then a query is ignored (section 4.1).
+        for uri in ["/.well-known/core", "/.well-known/core?href=/9*"] {
+            let links = peer.get(uri);
+            assert_eq!(
+                (code(&links).as_str(), format(&links)),
+                ("2.05", Some(LINK))
+            );
+            let links = text(&links);
+            assert!(links.contains(";rt=\"oma.lwm2m\";ct="), "{links}");
+            assert!(links.contains(&format!(",<{prefix}/3/0>,")), "{links}");
+            // As in the Register: nobody is told of the keys.
+            assert!(!links.contains(&format!("<{prefix}/0")), "{links}");
+        }
+        assert_eq!(code(&peer.get_as("/.well-known/core", LINK)), "2.05");
+        assert_eq!(code(&peer.get_as("/.well-known/core", JSON)), "4.06");
+        // Nobody is told of changes there.
+        let mut observed = request(RequestType::Get, "/.well-known/core");
+        observe::set_action(&mut observed, Action::Register);
+        let answer = peer.ask(observed);
+        assert_eq!(code(&answer), "2.05");
+        assert!(answer.get_option(CoapOption::Observe).is_none());
+        for uri in ["/.well-known", "/.well-known/core/1", "/well-known/core"] {
+            assert_ne!(code(&peer.get(uri)), "2.05", "{uri}");
+        }
+        for method in [RequestType::Put, RequestType::Post, RequestType::Delete] {
+            assert_eq!(
+                code(&peer.ask(request(method, "/.well-known/core"))),
+                "4.05"
+            );
+        }
+    }
+}
+
 #[test]
 fn everything_is_under_the_alternate_path() {
     let mut config = Config::default();
@@ -3055,6 +3171,30 @@ fn the_device_object_has_what_it_is_given() {
     assert_eq!(peer.put("/3/0/15", TEXT, "Europe/Paris"), "2.04");
     assert_eq!(peer.objects.1.timezone.as_deref(), Some("Europe/Paris"));
     assert_eq!(peer.objects.1.utc_offset, None);
+}
+
+/// LwM2M Core 1.1.1, appendix E.4.
+#[test]
+fn a_voltage_and_a_current_are_of_a_power_source_with_the_same_instance() {
+    let mut device = Device::default();
+    device.power_sources = BTreeMap::from([(0, 1), (3, 5)]);
+    device.power_source_voltages = BTreeMap::from([(1, 3300), (3, 5000)]);
+    device.power_source_currents = BTreeMap::from([(1, 20)]);
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    assert_eq!(text(&peer.get("/3/0/7/3")), "5000");
+    for path in ["/3/0/7/1", "/3/0/8", "/3/0/8/1"] {
+        assert_eq!(code(&peer.get(path)), "4.04", "{path}");
+    }
+}
+
+/// LwM2M Core 1.1.1, appendix E.4.
+#[test]
+fn a_server_can_have_the_device_go_back_to_how_it_left_the_factory() {
+    let mut device = Device::default();
+    device.can_factory_reset = true;
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    assert_eq!(peer.execute("/3/0/5", ""), "2.04");
+    assert_eq!(peer.events(), [Event::Executed(Device::FACTORY_RESET)]);
 }
 
 /// LwM2M Core 1.1.1, appendix E.4.
@@ -3460,6 +3600,10 @@ fn a_position_that_is_not_finite_cannot_be_read_in_senml() {
 fn links_that_are_none_are_not_sent() {
     let mut peer = Peer::new(objects());
     let light = peer.objects.2.lights.get_mut(&0).unwrap();
+    // The grammar of RFC 6690, section 2, has no space after a comma.
+    light.links = BTreeMap::from([(1, "</3/0>, </1/0>".into())]);
+    assert_eq!(code(&peer.get("/3311/0/9")), "5.00");
+    let light = peer.objects.2.lights.get_mut(&0).unwrap();
     light.links = BTreeMap::from([(1, "</3/0>,".into())]);
     assert_eq!(code(&peer.get("/3311/0/9")), "5.00");
     for format in [JSON, SENML_CBOR, TLV] {
@@ -3564,7 +3708,10 @@ fn large_bodies_go_both_ways() {
                 vec![(num << 4) as u8 | u8::from(more) << 3 | 6],
             );
             put.payload = block.to_vec();
-            code(&peer.ask(put))
+            let code = code(&peer.ask(put));
+            // A new connection would lose the blocks so far.
+            assert_eq!(peer.client.is_quiet(), !more);
+            code
         });
         blocks.collect()
     };
@@ -3589,6 +3736,7 @@ fn large_bodies_go_both_ways() {
         let mut get = request(RequestType::Get, "/9/0/0");
         get.add_option(CoapOption::Block2, vec![num << 4 | 6]);
         read.extend(peer.ask(get).payload);
+        assert_eq!(peer.client.is_quiet(), num == 2);
     }
     assert_eq!(read, file);
 }

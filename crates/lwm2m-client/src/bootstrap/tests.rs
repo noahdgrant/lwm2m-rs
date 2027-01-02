@@ -434,6 +434,43 @@ fn bootstrapped(short_server_id: u16) -> ServerInstance {
     account
 }
 
+/// LwM2M Core 1.1.1, section 7.3.1.
+#[test]
+fn a_device_without_a_name_asks_only_a_bootstrap_server_over_dtls() {
+    for (uri, is_asked) in [
+        ("coap://bootstrap.example.com", false),
+        ("CoAP://%zz", false),
+        ("coaps://bootstrap.example.com", true),
+    ] {
+        let account = SecurityAccount::bootstrap(uri, Credentials::None);
+        let mut setup = Setup::with(Config::default(), account);
+        setup.bootstrap.parameters.endpoint = None;
+        setup.start().unwrap();
+        if is_asked {
+            assert_eq!(queries(&setup.sent()), ["pct=112"]);
+            continue;
+        }
+        let Event::Failed { failure, .. } = setup.event() else {
+            panic!("no failure");
+        };
+        assert_eq!(failure, Failure::NoName);
+        assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
+    }
+}
+
+/// LwM2M Transport 1.1.1, section 6.4.2, and RFC 7252, section 6.4.
+#[test]
+fn a_bootstrap_request_has_the_path_and_the_query_of_the_uri_of_its_server() {
+    let uri = "coap://bootstrap.example.com/a?c=d";
+    let account = SecurityAccount::bootstrap(uri, Credentials::None);
+    let mut setup = Setup::with(Config::default(), account);
+    setup.start().unwrap();
+    let request = setup.sent();
+    let path = request.get_option(CoapOption::UriPath).unwrap();
+    assert!(path.iter().eq([&b"a"[..], b"bs"]), "{path:?}");
+    assert_eq!(queries(&request), ["c=d", "ep=dev", "pct=112"]);
+}
+
 #[test]
 fn a_device_from_the_factory_gets_a_server_to_register_with() {
     let mut setup = Setup::new();
@@ -1544,13 +1581,87 @@ fn what_only_the_device_knows_is_not_written() {
     assert_eq!(changes.of(3304), Some(&BTreeMap::from([(0, written)])));
 }
 
+/// Sensors, each with what it measures and a name.
+struct Sensors(Vec<u16>);
+
+impl Object for Sensors {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[
+            Resource::read(1, ValueType::Float).mandatory().fixed(),
+            Resource::read_write(2, ValueType::String),
+        ];
+        Definition::new(3399, RESOURCES).multiple().configurable()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.clone()
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Ok(1.5.into())
+    }
+
+    fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
+        true
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        for (instance, change) in changes {
+            self.0.retain(|id| *id != instance);
+            if change != Change::Delete {
+                self.0.push(instance);
+            }
+        }
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn no_instance_is_made_or_changed_by_a_write_of_what_only_the_device_knows() {
+    let mut setup = Setup::new();
+    setup.more = vec![Box::new(Sensors(vec![0, 1]))];
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    let measured = |id| [Node::new(Path::Resource(3399, id, 1), 7.5.into())];
+    assert_eq!(
+        setup.write("/3399/4/1", &measured(4)),
+        ResponseType::BadRequest
+    );
+    assert_eq!(
+        setup.write("/3399/0/1", &measured(0)),
+        ResponseType::Changed
+    );
+    // One that is there by now, and one that is there no more.
+    let name = [Node::new(Path::Resource(3399, 5, 2), "attic".into())];
+    assert_eq!(setup.write("/3399/5", &name), ResponseType::Changed);
+    assert_eq!(
+        setup.write("/3399/5/1", &measured(5)),
+        ResponseType::Changed
+    );
+    assert_eq!(setup.delete("/3399/1"), ResponseType::Deleted);
+    assert_eq!(
+        setup.write("/3399/1/1", &measured(1)),
+        ResponseType::BadRequest
+    );
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let Event::Finished { changes, .. } = setup.event() else {
+        panic!("it goes on");
+    };
+    let named = Change::Replace(Values::from([(2, "attic".into())]));
+    let expected = BTreeMap::from([(1, Change::Delete), (5, named)]);
+    assert_eq!(changes.of(3399), Some(&expected));
+}
+
 #[test]
 fn links_may_be_to_what_is_written_later_and_have_to_be_links() {
     let mut setup = Setup::new();
     setup.more = vec![Box::new(Place::default())];
     let mut setup = setup.accepted();
     let links = |text: &str| of(3304, 5752, Value::CoreLink(text.into()));
-    for text in ["not a link", "</1/1>,"] {
+    for text in ["not a link", "</1/1>,", "</1/1>, </1/1>"] {
         // As a string, as it cannot be written as links.
         let answer = setup.write("/3304/0", &[of(3304, 5752, text)]);
         assert_eq!(answer, ResponseType::BadRequest, "{text}");
@@ -1780,13 +1891,56 @@ mod firmware {
         setup.event();
 
         let mut setup = setup.accepted();
-        // What it does not have to have is ignored.
+        // What the package is called begins nothing.
         let name = [of(5, 6, "firmware")];
         assert_eq!(setup.write("/5/0", &name), ResponseType::Changed);
         assert_eq!(setup.finish(), ResponseType::Changed);
         assert_eq!(setup.instances(5), [0]);
         assert_eq!(setup.holds(5, 3), Some(0.into()));
-        assert_eq!(setup.holds(5, 6), None);
+        assert_eq!(setup.holds(5, 6), Some("firmware".into()));
+    }
+
+    /// LwM2M Core 1.1.1, section 6.1.7.5: what is in the payload is written. Appendix E.6 has the client
+    /// set the State, and what it implements nobody can change.
+    #[test]
+    fn a_bootstrap_server_writes_every_resource_of_the_firmware() {
+        let mut setup = Setup::new();
+        let object = FirmwareUpdate::new(Untouched).with_package();
+        setup.more = vec![Box::new(object)];
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let of_the_device = [of(5, 3, 1), of(5, 5, 8), of(5, 9, 0)];
+        for node in of_the_device.iter().chain([&of(5, 6, "one")]) {
+            let path = node.path.to_string();
+            let answer = setup.write(&path, slice::from_ref(node));
+            assert_eq!(answer, ResponseType::Changed, "{path}");
+        }
+        // It fetches nothing, so it does not have this.
+        let protocols = Node::new(Path::ResourceInstance(5, 0, 8, 0), 2.into());
+        assert_eq!(
+            setup.write("/5/0/8", &[protocols]),
+            ResponseType::BadRequest
+        );
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        setup.event();
+        // The package is still there.
+        for (id, expected) in [
+            (3, 2.into()),
+            (5, 0.into()),
+            (9, 1.into()),
+            (6, "one".into()),
+        ] {
+            assert_eq!(setup.holds(5, id), Some(expected), "{id}");
+        }
+
+        // A write of all of it leaves nothing that it does not have.
+        let mut setup = setup.accepted();
+        let whole = [&of_the_device[..], &[of(5, 7, "1.2")]].concat();
+        assert_eq!(setup.write("/5/0", &whole), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        for (id, expected) in [(3, Some(0.into())), (6, None), (7, Some("1.2".into()))] {
+            assert_eq!(setup.holds(5, id), expected, "{id}");
+        }
     }
 }
 
@@ -1814,6 +1968,7 @@ fn a_resource_is_written_where_it_is_and_where_it_is_not() {
     setup.security.accounts.insert(1, account);
     setup.server = Server::new(5, 60);
     setup.server.accounts.get_mut(&0).unwrap().disable_timeout = Some(9);
+    setup.access = Some(AccessControl::default());
     let mut setup = setup.accepted();
     let lifetime = Path::Resource(1, 0, 1);
     let text = DataFormat::Text;
@@ -1866,6 +2021,7 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     let mut setup = Setup::new();
     setup.server = Server::new(5, 60);
     setup.server.accounts.get_mut(&0).unwrap().disable_timeout = Some(9);
+    setup.access = Some(AccessControl::default());
     let mut setup = setup.accepted();
     for format in [
         DataFormat::Tlv,
@@ -1904,6 +2060,16 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     second.sequence_delay = Some(u32::MAX);
     second.sequence_count = Some(4);
     assert_eq!(setup.server.accounts[&1], second);
+}
+
+/// RFC 6690, section 4.
+#[test]
+fn the_bootstrap_server_finds_the_links_at_the_well_known_path() {
+    let mut setup = Setup::new().accepted();
+    let links = setup.discover("/.well-known/core");
+    assert_eq!(links, setup.discover("/"));
+    let put = code(&setup.ask(request(RequestType::Put, "/.well-known/core")));
+    assert_eq!(put, ResponseType::MethodNotAllowed);
 }
 
 #[test]
@@ -2109,7 +2275,9 @@ fn how_much_is_left_by_one_bootstrap_after_another_is_limited() {
             ..Config::default()
         };
         let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
-        let mut setup = Setup::with(config, account).accepted();
+        let mut setup = Setup::with(config, account);
+        setup.access = Some(AccessControl::default());
+        let mut setup = setup.accepted();
         setup.write_server(1, 101);
         if !fits {
             setup.refused_as(Inconsistency::TooLarge);
@@ -2626,7 +2794,9 @@ fn more_servers_than_the_device_can_have_are_refused() {
         ..Config::default()
     };
     let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
-    let mut setup = Setup::with(config, account).accepted();
+    let mut setup = Setup::with(config, account);
+    setup.access = Some(AccessControl::default());
+    let mut setup = setup.accepted();
     for id in 1..=3 {
         setup.write_server(id, i64::from(id));
     }
@@ -2635,6 +2805,57 @@ fn more_servers_than_the_device_can_have_are_refused() {
     // The bootstrap server can take one back.
     assert_eq!(setup.delete("/0/3"), ResponseType::Deleted);
     assert_eq!(setup.finish(), ResponseType::Changed);
+}
+
+/// The name to ask a server for has to be known before the device has only that server.
+#[cfg(feature = "certificates")]
+#[test]
+fn an_account_with_a_name_that_no_server_can_be_asked_for_is_refused() {
+    let mut setup = Setup::new().accepted();
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let before = (setup.security.clone(), setup.server.clone());
+    let sni = |name: &str| Node::new(Path::Resource(0, 1, 14), name.into());
+
+    let longest_label = "a".repeat(63);
+    let too_long = format!("{longest_label}a");
+    for name in ["urn:dev:os:1", "192.0.2.1.", "two words", "a..b", &too_long] {
+        setup.bootstrap.poll_event();
+        let mut again = setup.accepted();
+        assert_eq!(again.delete("/"), ResponseType::Deleted);
+        again.write_server(1, 102);
+        let answer = again.write("/0/1/14", &[sni(name)]);
+        assert_eq!(answer, ResponseType::Changed);
+        again.refused_as(Inconsistency::Object(0));
+        let now = (again.security.clone(), again.server.clone());
+        assert_eq!(now, before, "{name}");
+        // The bootstrap server gives up, and the device still has the server from before.
+        again.at(again.now + Duration::from_secs(300));
+        assert!(matches!(again.event(), Event::Failed { .. }));
+        let now = (again.security.clone(), again.server.clone());
+        assert_eq!(now, before, "{name}");
+        setup = again;
+    }
+
+    // It can also correct that. Without credentials nobody is asked for a name.
+    for (name, mode) in [
+        ("lwm2m.example.com", 0),
+        ("192.0.2.1", 0),
+        ("", 0),
+        ("urn:dev:os:1", 3),
+    ] {
+        let mut setup = Setup::new().accepted();
+        setup.write_server(1, 101);
+        let answer = setup.write("/0/1/14", &[sni("two words")]);
+        assert_eq!(answer, ResponseType::Changed);
+        setup.refused_as(Inconsistency::Object(0));
+        let mode = Node::new(Path::Resource(0, 1, 2), mode.into());
+        assert_eq!(setup.write("/0/1/2", &[mode]), ResponseType::Changed);
+        assert_eq!(setup.write("/0/1/14", &[sni(name)]), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        let given = setup.security.accounts[&1].handshake.server_name.clone();
+        assert_eq!(given.unwrap_or_default(), name);
+    }
 }
 
 #[test]
@@ -3969,6 +4190,189 @@ mod rights {
     }
 }
 
+/// A device that has an account of the server with the ID 1, at instance 1, and its registered client.
+fn with_client() -> (Setup, crate::Client<Closure>) {
+    let mut setup = Setup::new();
+    setup.access = Some(AccessControl::default());
+    let account = SecurityAccount::server(1, URI, Credentials::None);
+    setup.security.accounts.insert(1, account);
+    let of_server = |lifetime| ServerInstance::new(1, lifetime);
+    setup.server.accounts.insert(1, of_server(300));
+    let config = crate::Config {
+        server_instance: 1,
+        ..Default::default()
+    };
+    let parameters = lwm2m_core::registration::Register::new("dev", 300);
+    let random: Closure = |bytes| bytes.fill(4);
+    let mut client = setup.call(|_, objects, now| {
+        let mut client = crate::Client::new(parameters, objects, config, random).unwrap();
+        client.register(now);
+        client
+    });
+    let datagram = client.poll_transmit(setup.now).unwrap();
+    let mut answer = reply(
+        &Packet::from_bytes(&datagram).unwrap(),
+        ResponseType::Created,
+    );
+    answer.add_option(CoapOption::LocationPath, "rd".into());
+    let answer = answer.to_bytes().unwrap();
+    setup.call(|_, objects, now| client.receive(&answer, objects, now));
+    assert!(client.is_registered());
+    (setup, client)
+}
+
+/// What the client says of a bootstrap in which this happens, and what it sends then.
+fn told(
+    setup: &mut Setup,
+    client: &mut crate::Client<Closure>,
+    configure: impl FnOnce(&mut Setup),
+) -> (crate::AccountState, Option<Packet>) {
+    configure(setup);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let Event::Finished { changes, .. } = setup.event() else {
+        panic!("it is not done");
+    };
+    let state = setup.call(|_, objects, now| client.bootstrapped(&changes, objects, now));
+    let sent = client.poll_transmit(setup.now);
+    (state, sent.map(|sent| Packet::from_bytes(&sent).unwrap()))
+}
+
+#[test]
+fn a_client_by_itself_is_told_when_a_bootstrap_has_changed_its_account() {
+    use crate::AccountState::{Gone, Renewed, Same};
+
+    // Another server concerns it only as far as the objects have other instances.
+    let (setup, mut client) = with_client();
+    let mut setup = setup.accepted();
+    let (state, sent) = told(&mut setup, &mut client, |setup| setup.write_server(2, 2));
+    assert_eq!(state, Same);
+    assert_eq!(queries(&sent.unwrap()), [""; 0]);
+
+    // So does its own instance of the Server object. The lifetime is another now.
+    let (setup, mut client) = with_client();
+    let mut setup = setup.accepted();
+    let (state, sent) = told(&mut setup, &mut client, |setup| {
+        assert_eq!(setup.write("/1/1", &server(1, 1)), ResponseType::Changed);
+    });
+    assert_eq!(state, Same);
+    assert_eq!(queries(&sent.unwrap()), ["lt=600"]);
+
+    // Its key is written, or is in another instance. Nothing more goes over the old connection.
+    for instance in [1, 5] {
+        let (setup, mut client) = with_client();
+        let mut setup = setup.accepted();
+        let (state, sent) = told(&mut setup, &mut client, |setup| {
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            let path = format!("/0/{instance}");
+            let written = setup.write(&path, &security(instance, 1));
+            assert_eq!(written, ResponseType::Changed);
+            assert_eq!(setup.write("/1/1", &server(1, 1)), ResponseType::Changed);
+        });
+        assert_eq!((state, sent), (Renewed, None));
+        // Over the new one it registers with what is there now.
+        client.reconnected(setup.now);
+        let register = client.poll_transmit(setup.now).unwrap();
+        let register = Packet::from_bytes(&register).unwrap();
+        assert_eq!(
+            register.header.code,
+            MessageClass::Request(RequestType::Post)
+        );
+        assert!(queries(&register).contains(&"lt=600"), "{register:?}");
+        assert!(queries(&register).contains(&"ep=dev"), "{register:?}");
+
+        // The next bootstrap is about something else.
+        let mut setup = setup.accepted();
+        let (state, _) = told(&mut setup, &mut client, |setup| setup.write_server(2, 2));
+        assert_eq!(state, Same);
+    }
+
+    // The account goes, or the instance is about another server.
+    for (instance, id) in [(2, 2), (1, 2)] {
+        let (setup, mut client) = with_client();
+        let mut setup = setup.accepted();
+        let (state, sent) = told(&mut setup, &mut client, |setup| {
+            assert_eq!(setup.delete("/"), ResponseType::Deleted);
+            setup.write_server(instance, id);
+        });
+        assert_eq!((state, sent), (Gone, None));
+    }
+}
+
+#[test]
+fn a_client_that_has_given_up_registers_again_once_a_bootstrap_has_renewed_its_account() {
+    use crate::AccountState::Renewed;
+
+    #[derive(Debug, PartialEq)]
+    enum Before {
+        GivenUp,
+        Retrying,
+        Deregistered,
+    }
+    for before in [Before::GivenUp, Before::Retrying, Before::Deregistered] {
+        let (mut setup, mut client) = with_client();
+        // It registers again at once, which fails.
+        client.disconnected(setup.now);
+        if before == Before::Deregistered {
+            client.disconnected(setup.now);
+            client.deregister(setup.now);
+        }
+        // It loses the connection each time.
+        loop {
+            if before == Before::Deregistered {
+                break;
+            }
+            client.disconnected(setup.now);
+            let Some(at) = client.poll_timeout() else {
+                assert_eq!(before, Before::GivenUp);
+                break;
+            };
+            if before == Before::Retrying && at > setup.now + Duration::from_secs(120) {
+                break;
+            }
+            setup.now = at;
+            setup.call(|_, objects, now| client.handle_timeout(objects, now));
+        }
+        while client.poll_transmit(setup.now).is_some() {}
+
+        let mut setup = setup.accepted();
+        let (state, sent) = told(&mut setup, &mut client, |setup| {
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            let written = setup.write("/0/1", &security(1, 1));
+            assert_eq!(written, ResponseType::Changed);
+            assert_eq!(setup.write("/1/1", &server(1, 1)), ResponseType::Changed);
+        });
+        assert_eq!((state, sent), (Renewed, None), "{before:?}");
+        client.reconnected(setup.now);
+        let sent = client.poll_transmit(setup.now);
+        // What the application has ended stays so.
+        if before == Before::Deregistered {
+            assert_eq!(sent, None);
+            continue;
+        }
+        let register = Packet::from_bytes(&sent.unwrap()).unwrap();
+        assert!(queries(&register).contains(&"ep=dev"), "{before:?}");
+        // The attempts begin anew.
+        client.disconnected(setup.now);
+        let next = setup.now + Duration::from_secs(60);
+        assert_eq!(client.poll_timeout(), Some(next), "{before:?}");
+        // The connection after that is as any other.
+        client.reconnected(setup.now);
+        assert_eq!(client.poll_transmit(setup.now), None);
+    }
+}
+
+#[test]
+fn a_client_whose_instance_of_the_server_object_is_another_is_of_no_use_any_more() {
+    // The device has an account of the same server, and the client stays with its instance.
+    let (setup, mut client) = with_client();
+    let mut setup = setup.accepted();
+    let (state, sent) = told(&mut setup, &mut client, |setup| {
+        assert_eq!(setup.delete("/1/1"), ResponseType::Deleted);
+        assert_eq!(setup.write("/1/3", &server(3, 1)), ResponseType::Changed);
+    });
+    assert_eq!((state, sent), (crate::AccountState::Gone, None));
+}
+
 const WITHIN: Duration = Duration::from_secs(20);
 
 /// One that wants to be shown that what it is asked is no older than this.
@@ -4185,6 +4589,11 @@ fn a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent() {
                 setup.access = None;
             }
             if is_consistent {
+                // LwM2M Core 1.1.1, section 8.
+                if servers > 1 && !has_object {
+                    setup.refused_as(Inconsistency::NeedsAccessControl);
+                    assert_eq!(setup.delete("/0/2"), ResponseType::Deleted);
+                }
                 assert_eq!(setup.finish(), ResponseType::Changed);
                 continue;
             }

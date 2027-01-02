@@ -22,7 +22,7 @@ use embassy_time::{Duration, Instant, Timer};
 use lwm2m_client::{
     Event as ClientEvent,
     bootstrap::{self, Failure, Inconsistency},
-    objects::{Credentials, Device, Security, SecurityAccount, Server},
+    objects::{AccessControl, Credentials, Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
@@ -42,7 +42,7 @@ use lwm2m_server::{
 
 const TRIGGER: Path = Path::Resource(1, 0, 9);
 
-type Objects = (Security, Server, Device);
+type Objects = (Security, Server, Device, AccessControl);
 type Ended<E> = Result<Bootstrapped, BootstrapError<E>>;
 
 /// One whose client does not run, as each test has a device of its own.
@@ -56,7 +56,12 @@ fn objects() -> Objects {
     let uri = format!("coap://{SERVER}:{BOOTSTRAP_PORT}");
     let account = SecurityAccount::bootstrap(uri, Credentials::None);
     let security = Security::new(account);
-    (security, Server::default(), Device::default())
+    (
+        security,
+        Server::default(),
+        Device::default(),
+        AccessControl::default(),
+    )
 }
 
 fn endpoint(account: &SecurityAccount) -> IpEndpoint {
@@ -752,7 +757,7 @@ fn a_bootstrap_server_is_told_when_an_object_refuses_what_was_stored() {
     let slot: Slot<Ended<Infallible>> = Slot::default();
     let (done, stack) = (Rc::clone(&slot), world.device);
     world.spawn(async move {
-        let (security, server, about) = objects();
+        let (security, server, about, _) = objects();
         let mut objects = (security, server, about, Fickle::default());
         let mut buffers = Buffers::<1280>::new();
         let server = endpoint(&objects.0.accounts[&0]);

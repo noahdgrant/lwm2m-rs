@@ -7,6 +7,8 @@
 
 mod configure;
 mod connectivity;
+#[cfg(feature = "certificates")]
+mod handshake;
 mod location;
 
 use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec::Vec};
@@ -19,6 +21,10 @@ pub use self::{
 #[cfg(feature = "access-control")]
 pub use crate::access::{AccessControl, AccessControlInstance, AccessRights};
 pub use lwm2m_core::bootstrap::Credentials;
+#[cfg(feature = "certificates")]
+pub use lwm2m_core::bootstrap::{CertificateUsage, HandshakeOptions, Matching};
+#[cfg(feature = "certificates")]
+use lwm2m_core::dtls::name_to_ask_for;
 use lwm2m_core::{
     arguments::Arguments,
     data::{Value, ValueType},
@@ -30,7 +36,7 @@ use lwm2m_core::{
 use crate::{
     bootstrap::Change,
     later::Request,
-    object::{CanWrite, Contents, Definition, Error, Object, Resource, Values},
+    object::{CanWrite, Contents, Definition, Error, Object, Resource, Values, by_id},
 };
 
 /// The bindings of a client that is reached over UDP.
@@ -42,15 +48,28 @@ const MAX_ACCOUNTS: usize = 16;
 /// The IDs a server can have (LwM2M Core 1.1, table E.1-2).
 const SHORT_SERVER_IDS: RangeInclusive<u16> = 1..=65534;
 
+/// The longest that a DNS name can be, in text and with a dot at its end (RFC 1035, section 2.3.4).
+#[cfg(feature = "certificates")]
+const MAX_SERVER_NAME: usize = 254;
+
+/// The most cipher suites that an account can have. There are some 20 for DTLS 1.2 and devices.
+#[cfg(feature = "certificates")]
+const MAX_CIPHER_SUITES: usize = 32;
+
 /// The Security object (0): where the servers are, and the credentials for them.
 ///
 /// The application puts the account of the bootstrap server in it, and
 /// [`Bootstrap`](crate::bootstrap::Bootstrap) those of the others. Give it to a
 /// [`Client`](crate::Client) among the other objects or not: no server sees it.
 ///
-/// It has the resources 0 to 5 and 10 to 12. Those about SMS, and 13 to 16, which say more of how
-/// a certificate is checked, are skipped when a bootstrap server writes them. A server that is to
-/// be reached over OSCORE is refused, as it would be reached without in its place.
+/// It has the resources 0 to 5 and 10 to 12, and with the feature `certificates` also 13 to 16, which
+/// say more of how a server is checked. Without that these are skipped when a bootstrap server
+/// writes them, as are those about SMS. A server that is to be reached over OSCORE is refused, as it
+/// would be reached without in its place.
+///
+/// A bootstrap server that writes an account with credentials and an SNI (14) that is neither a DNS
+/// name nor an IP address has its Bootstrap-Finish refused with 4.06, and the device keeps the accounts
+/// that it has. Nobody could be asked for that name, so the account would be of no use.
 ///
 /// With a client of LwM2M 1.0 it is version 1.0 of the object, which knows nothing of OSCORE.
 ///
@@ -83,6 +102,9 @@ pub struct SecurityAccount {
     /// or with 0, that is for ever. An [`Endpoint`](crate::endpoint::Endpoint) then
     /// [deletes it](crate::endpoint).
     pub account_timeout: Option<u32>,
+    /// How the server is checked, and what is offered to it.
+    #[cfg(feature = "certificates")]
+    pub handshake: HandshakeOptions,
 }
 
 impl SecurityAccount {
@@ -95,6 +117,8 @@ impl SecurityAccount {
             short_server_id: Some(short_server_id),
             hold_off: None,
             account_timeout: None,
+            #[cfg(feature = "certificates")]
+            handshake: HandshakeOptions::default(),
         }
     }
 
@@ -110,6 +134,8 @@ impl SecurityAccount {
     /// The account with these values, some of which may be those of one there was. `None` when it
     /// is not one that the object can have.
     fn read(mut values: Values) -> Option<Self> {
+        #[cfg(feature = "certificates")]
+        let handshake = handshake::read(&mut values)?;
         let mut take = |resource| match values.remove(&resource) {
             Some(Contents::Single(value)) => Some(value),
             _ => None,
@@ -153,18 +179,24 @@ impl SecurityAccount {
             None | Some(Value::ObjectLink(u16::MAX, u16::MAX)) => {}
             Some(_) => return None,
         }
+        let credentials =
+            Credentials::from_resources(mode, public_key, server_public_key, secret_key)?;
+        // The drivers refuse such an account, and the bootstrap server can still correct it now.
+        #[cfg(feature = "certificates")]
+        if credentials != Credentials::None
+            && let Some(name) = &handshake.server_name
+        {
+            name_to_ask_for(name).ok()?;
+        }
         Some(Self {
             uri,
             is_bootstrap,
-            credentials: Credentials::from_resources(
-                mode,
-                public_key,
-                server_public_key,
-                secret_key,
-            )?,
+            credentials,
             short_server_id,
             hold_off,
             account_timeout,
+            #[cfg(feature = "certificates")]
+            handshake,
         })
     }
 
@@ -172,7 +204,7 @@ impl SecurityAccount {
     fn values(&self) -> Values {
         let (mode, [public_key, server_public_key, secret_key]) = self.credentials.to_resources();
         let number = |number: Option<u32>| number.map(|number| i64::from(number).into());
-        [
+        let values = [
             (0, Some(self.uri.clone().into())),
             (1, Some(self.is_bootstrap.into())),
             (2, Some(mode.into())),
@@ -182,10 +214,11 @@ impl SecurityAccount {
             (10, number(self.short_server_id.map(u32::from))),
             (11, number(self.hold_off)),
             (12, number(self.account_timeout)),
-        ]
-        .into_iter()
-        .filter_map(|(resource, contents)| Some((resource, contents?)))
-        .collect()
+        ];
+        let values = values.into_iter();
+        #[cfg(feature = "certificates")]
+        let values = values.chain(handshake::values(&self.handshake));
+        by_id(values.filter_map(|(resource, contents)| Some((resource, contents?))))
     }
 }
 
@@ -206,6 +239,14 @@ const SECURITY: Definition<'static> = Definition::new(
         Resource::bootstrap(10, ValueType::Integer),
         Resource::bootstrap(11, ValueType::Integer),
         Resource::bootstrap(12, ValueType::Integer),
+        #[cfg(feature = "certificates")]
+        Resource::bootstrap(13, ValueType::Unsigned).within(0, 3),
+        #[cfg(feature = "certificates")]
+        Resource::bootstrap(14, ValueType::String),
+        #[cfg(feature = "certificates")]
+        Resource::bootstrap(15, ValueType::Unsigned).within(0, 3),
+        #[cfg(feature = "certificates")]
+        Resource::bootstrap(16, ValueType::Unsigned).multiple(),
         Resource::bootstrap(17, ValueType::ObjectLink),
     ],
 )
@@ -287,6 +328,9 @@ impl Object for Security {
             10 => account.short_server_id.is_some(),
             11 => account.hold_off.is_some(),
             12 => account.account_timeout.is_some(),
+            #[cfg(feature = "certificates")]
+            13..=16 => (handshake::values(&account.handshake).into_iter())
+                .any(|(id, contents)| id == resource && contents.is_some()),
             _ => false,
         })
     }
@@ -405,7 +449,7 @@ pub struct ServerInstance {
     /// Leave it `None`, and the client sets it to what its registration parameters say. An
     /// application that stores the accounts stores this too, as a server may have written it.
     pub binding: Option<String>,
-    /// The number of the last DTLS alert with which this server ended a session or a handshake
+    /// The number of the last DTLS alert that came from this server, also when it ended nothing
     /// (TLS-DTLS Alert Code, 11), such as 115 for an identity that it does not know. The client sets
     /// it ([`Client::alert_received`](crate::Client::alert_received)), and servers can read it.
     ///
@@ -519,7 +563,7 @@ impl ServerInstance {
     fn values(&self) -> Values {
         let number = |number: Option<u32>| number.map(|number| i64::from(number).into());
         let unsigned = |number: Option<u32>| number.map(|number| unsigned(number.into()));
-        [
+        let values = [
             (0, number(Some(self.short_server_id.into()))),
             (1, number(Some(self.lifetime))),
             (2, number(self.default_min_period)),
@@ -537,10 +581,9 @@ impl ServerInstance {
             (19, unsigned(self.sequence_delay)),
             (20, unsigned(self.sequence_count)),
             (23, self.mute_send.map(Into::into)),
-        ]
-        .into_iter()
-        .filter_map(|(resource, contents)| Some((resource, contents?)))
-        .collect()
+        ];
+        let values = values.into_iter();
+        by_id(values.filter_map(|(resource, contents)| Some((resource, contents?))))
     }
 
     /// The optional resource with this ID.
@@ -810,9 +853,10 @@ pub struct Device {
     pub can_factory_reset: bool,
     /// Available Power Sources (6): the kind of each, from 0 to 7, by an ID of the application's.
     pub power_sources: BTreeMap<u16, i64>,
-    /// Power Source Voltage (7), in mV, by the ID of the power source.
+    /// Power Source Voltage (7), in mV, by the ID of the power source. One without a source of the same ID
+    /// is not there for a server, as it would not know what it is about (LwM2M Core 1.1.1, appendix E.4).
     pub power_source_voltages: BTreeMap<u16, i64>,
-    /// Power Source Current (8), in mA, by the ID of the power source.
+    /// Power Source Current (8), in mA, by the ID of the power source, as the voltage.
     pub power_source_currents: BTreeMap<u16, i64>,
     /// Battery Level (9), in percent.
     pub battery_level: Option<u8>,
@@ -830,7 +874,8 @@ pub struct Device {
     ///
     /// The time is what the server says, and may be any. A bootstrap server can set it too, once the
     /// bootstrap is done, so some seconds late. **Nobody is told when that fails**: a bootstrap is done
-    /// as a whole or not at all, and this may not be undone. Without this, or without a clock, a
+    /// as a whole or not at all, and this may not be undone. Without this a write of a bootstrap server
+    /// is taken and the time stays that of the clock, as only the device can say it. Without a clock a
     /// write of the time by itself gets 4.00, and in one of the whole object the time is left out.
     /// To [apply](crate::bootstrap::Changes::apply) the changes to a copy calls this too. With
     /// [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a bootstrap
@@ -960,18 +1005,20 @@ impl Device {
     fn contents(&self, resource: u16) -> Option<Contents> {
         let text = |text: &Option<String>| text.clone().map(Contents::from);
         let number = |number: Option<i64>| number.map(Contents::from);
-        let numbers = |numbers: &BTreeMap<u16, i64>| {
-            let copied = numbers.iter().map(|(id, number)| (*id, *number));
-            (!numbers.is_empty()).then(|| copied.collect::<Contents>())
+        let of_sources = |given: &BTreeMap<u16, i64>| {
+            let is_there = |(id, _): &(&u16, _)| self.power_sources.contains_key(id);
+            let mut given = given.iter().filter(is_there).peekable();
+            given.peek()?;
+            Some(given.map(|(id, number)| (*id, *number)).collect())
         };
         match resource {
             0 => text(&self.manufacturer),
             1 => text(&self.model_number),
             2 => text(&self.serial_number),
             3 => text(&self.firmware_version),
-            6 => numbers(&self.power_sources),
-            7 => numbers(&self.power_source_voltages),
-            8 => numbers(&self.power_source_currents),
+            6 => of_sources(&self.power_sources),
+            7 => of_sources(&self.power_source_voltages),
+            8 => of_sources(&self.power_source_currents),
             9 => number(self.battery_level.map(i64::from)),
             10 => number(self.memory_free.map(i64::from)),
             11 if self.errors.is_empty() => Some([(0, 0i64)].into_iter().collect()),

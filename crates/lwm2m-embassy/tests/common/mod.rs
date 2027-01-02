@@ -16,7 +16,7 @@ use std::{
 
 use embassy_futures::select::{Either3, select3};
 use embassy_net::{
-    IpAddress, IpEndpoint, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
+    IpEndpoint, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
     udp::{PacketMetadata, UdpSocket},
 };
 use embassy_net_driver_channel::{
@@ -32,7 +32,7 @@ use lwm2m_client::{
 use lwm2m_core::{
     bootstrap::BootstrapRequest, coap::Packet, data::ValueType, path::Path, registration::Register,
 };
-use lwm2m_embassy::{Buffers, Client, default_client_config, instant};
+use lwm2m_embassy::{Buffers, Client, Remote, default_client_config, instant};
 use lwm2m_server::{
     Answer, AnyNameFromAnywhere, Refusal, Registration, RequestError,
     bootstrap::{self, Account, BootstrapServer, Configuration, Event as Bootstrapping, Provider},
@@ -137,7 +137,7 @@ impl Task {
 
 pub struct World {
     /// Where the client looks for the server.
-    pub server_address: IpAddress,
+    pub remote: Remote,
     tasks: Vec<Task>,
     client_task: Option<Task>,
     /// How often the client's task ran.
@@ -237,7 +237,7 @@ async fn serve(
     }
 }
 
-fn test_server() -> TestServer {
+pub fn test_server() -> TestServer {
     let mut server =
         TestServer::with_access(lwm2m_server::Config::default(), count, AnyNameFromAnywhere);
     server.set_model(|object, resource| {
@@ -325,7 +325,7 @@ impl World {
             )),
         ];
         let mut world = Self {
-            server_address: SERVER.into(),
+            remote: (SERVER, PORT).into(),
             tasks,
             client_task: None,
             client_runs: 0,
@@ -361,7 +361,7 @@ impl World {
 
     pub fn run_client(&mut self) {
         let (client, stack) = (Rc::clone(&self.client), self.device);
-        let server = (self.server_address, PORT);
+        let server = self.remote.clone();
         self.client_task = Some(Task::new(async move {
             let mut buffers = Buffers::<1280>::new();
             client.run(stack, server, &mut buffers).await
@@ -370,6 +370,18 @@ impl World {
 
     pub fn stop_client(&mut self) {
         self.client_task = None;
+    }
+
+    /// Has one that registers with these parameters in place of the client, which does not run yet.
+    pub fn replace_client(&mut self, parameters: Register) {
+        self.stop_client();
+        let objects = (
+            Server::new(1, parameters.lifetime),
+            Light::default(),
+            DeviceObject::default(),
+        );
+        let config = default_client_config();
+        self.client = Rc::new(Client::new(parameters, objects, config, count as Random).unwrap());
     }
 
     /// Runs the tasks until none was woken.
@@ -408,6 +420,13 @@ impl World {
             assert!(Instant::now() < end, "not in {seconds} s");
             MockDriver::get().advance(Duration::from_millis(100));
         }
+    }
+
+    /// Lets this much time pass at once. Nothing else should be due in it, as that is late then.
+    pub fn skip(&mut self, seconds: u64) {
+        self.settle();
+        MockDriver::get().advance(Duration::from_secs(seconds));
+        self.settle();
     }
 
     pub fn pass(&mut self, seconds: u64) {

@@ -5,14 +5,12 @@ use std::{
     future::poll_fn,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll},
     time::Duration,
 };
 
+use lwm2m_core::registration::ProtocolVersion;
 use tokio::{
     io::ReadBuf,
     net::{ToSocketAddrs, UdpSocket, lookup_host},
@@ -65,9 +63,13 @@ const TIMES_ASKED: usize = 256;
 #[derive(Debug)]
 pub struct UdpConnector {
     host: String,
+    /// That of the server, if this is not what a DTLS connector sends with.
+    uri: String,
     port: u16,
-    /// How many connections were tried.
-    tried: AtomicUsize,
+    known: Known,
+    /// What the name stands for in a test.
+    #[cfg(all(test, target_os = "linux"))]
+    resolved: Option<Vec<SocketAddr>>,
     pub(crate) check_every: Option<Duration>,
     open: Open,
 }
@@ -85,12 +87,60 @@ impl fmt::Debug for Open {
     }
 }
 
+/// What is known of the addresses of a server.
+#[derive(Debug, Default)]
+struct Addresses {
+    /// Where nobody has answered since they were last tried. None but those that the name has.
+    silent: Vec<SocketAddr>,
+    /// The last that has answered.
+    answered: Option<SocketAddr>,
+}
+
+/// The same for all connectors that go on from each other.
+#[derive(Clone, Debug, Default)]
+struct Known(Arc<Mutex<Addresses>>);
+
+impl Known {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Addresses> {
+        // Nothing here panics half way.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Puts them in the order to try them in: the one that has answered, and then those that are not
+    /// known to be silent. Once all are, it begins anew.
+    fn sort(&self, addresses: &mut [SocketAddr]) {
+        let mut known = self.lock();
+        known.silent.retain(|silent| addresses.contains(silent));
+        if addresses.iter().all(|it| known.silent.contains(it)) {
+            known.silent.clear();
+        }
+        // It keeps the order of the system among the others (RFC 6724, section 6).
+        addresses.sort_by_key(|it| (known.silent.contains(it), known.answered != Some(*it)));
+    }
+
+    /// Counts as silent until it answers.
+    fn tried(&self, address: SocketAddr) {
+        let mut known = self.lock();
+        if !known.silent.contains(&address) {
+            known.silent.push(address);
+        }
+    }
+
+    fn answered(&self, address: SocketAddr) {
+        let mut known = self.lock();
+        known.silent.retain(|silent| *silent != address);
+        known.answered = Some(address);
+    }
+}
+
 impl UdpConnector {
     /// `server` is a host name or an IP address, and a port, such as `leshan.example.com:5683`,
     /// `[2001:db8::1]:5683` or `[fe80::1%eth0]:5683`. It is an error if it is not of that form.
     ///
-    /// A name is resolved for each connection. When it has several addresses, each connection
-    /// starts with the one after the last one's, as UDP does not say which of them answers.
+    /// A name is resolved for each connection. When it has several addresses, a connection is to one
+    /// where nobody was silent the last time, until all were (RFC 6724, section 2). One that has
+    /// answered comes first. UDP does not say that nobody is there, so a silent one costs all the time
+    /// that a Register or a DTLS handshake has.
     pub fn new(server: &str) -> Result<Self, InvalidServer> {
         let (host, port) = server.rsplit_once(':').ok_or(InvalidServer)?;
         let bracketed = host
@@ -107,9 +157,12 @@ impl UdpConnector {
             return Err(InvalidServer);
         }
         Ok(Self {
+            uri: format!("coap://{server}"),
             host: bracketed.unwrap_or(host).to_owned(),
             port,
-            tried: AtomicUsize::new(0),
+            known: Known::default(),
+            #[cfg(all(test, target_os = "linux"))]
+            resolved: None,
             check_every: Some(CHECK_EVERY),
             open: Open(Arc::new(open)),
         })
@@ -127,6 +180,30 @@ impl UdpConnector {
             check_every: every.map(|every| every.max(LEAST_PAUSE)),
             ..self
         }
+    }
+
+    /// Whether the other one is for the same server.
+    pub(crate) fn has_server_of(&self, other: &Self) -> bool {
+        (&self.host, self.port) == (&other.host, other.port)
+    }
+
+    /// A connector for a name that stands for these addresses.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn resolved_to(self, addresses: &[SocketAddr]) -> Self {
+        Self {
+            resolved: Some(addresses.to_vec()),
+            ..self
+        }
+    }
+
+    async fn resolve(&self) -> io::Result<Vec<SocketAddr>> {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(addresses) = &self.resolved {
+            return Ok(addresses.clone());
+        }
+        Ok(lookup_host((self.host.as_str(), self.port))
+            .await?
+            .collect())
     }
 
     /// A connector in the network of a test.
@@ -158,18 +235,15 @@ impl std::error::Error for InvalidServer {}
 impl Connector for UdpConnector {
     type Connection = UdpConnection;
 
-    async fn connect(&self) -> io::Result<UdpConnection> {
-        let mut addresses: Vec<SocketAddr> = lookup_host((self.host.as_str(), self.port))
-            .await?
-            .collect();
-        let tried = self.tried.fetch_add(1, Ordering::Relaxed);
-        let first = tried.checked_rem(addresses.len()).unwrap_or(0);
-        addresses.rotate_left(first);
+    async fn connect(&self, _: ProtocolVersion) -> io::Result<UdpConnection> {
+        let mut addresses = self.resolve().await?;
+        self.known.sort(&mut addresses);
         let mut result = Err(io::Error::new(
             io::ErrorKind::NotFound,
             "the server's name has no address",
         ));
         for address in addresses {
+            self.known.tried(address);
             result = self.connect_to(address);
             if result.is_ok() {
                 break;
@@ -180,6 +254,16 @@ impl Connector for UdpConnector {
 
     fn server_host(&self) -> Option<&str> {
         Some(&self.host)
+    }
+
+    fn server_uri(&self) -> Option<&str> {
+        Some(&self.uri)
+    }
+
+    fn go_on_from(&mut self, earlier: &Self) {
+        if self.has_server_of(earlier) {
+            self.known = earlier.known.clone();
+        }
     }
 }
 
@@ -192,6 +276,7 @@ impl UdpConnector {
             socket: UdpSocket::from_std(socket)?,
             pause: ErrorPause::default(),
             server,
+            unheard: Some(self.known.clone()),
             local,
             check_every: self.check_every,
             checked_at: Instant::now(),
@@ -219,6 +304,8 @@ pub struct UdpConnection {
     socket: UdpSocket,
     pause: ErrorPause,
     server: SocketAddr,
+    /// Where to note that the server has answered, until it has.
+    unheard: Option<Known>,
     /// The address of the device that the server knows.
     local: IpAddr,
     check_every: Option<Duration>,
@@ -239,6 +326,7 @@ impl Connection for UdpConnection {
                     socket.poll_recv(context, &mut datagram)
                 }) => {
                     received?;
+                    self.heard();
                     return Ok(datagram.filled().len());
                 }
                 () = sleep_until(check_at.unwrap_or(self.checked_at)), if check_at.is_some() => {}
@@ -269,6 +357,26 @@ impl Connection for UdpConnection {
 }
 
 impl UdpConnection {
+    /// Notes that the server has answered.
+    fn heard(&mut self) {
+        if let Some(known) = self.unheard.take() {
+            known.answered(self.server);
+        }
+    }
+
+    /// Has a datagram not count as an answer, as anyone can send one. `Heard` is for when it is proved.
+    #[cfg(feature = "dtls")]
+    pub(crate) fn unproved(&mut self) -> Heard {
+        Heard(self.unheard.take())
+    }
+
+    /// The server has proved itself.
+    #[cfg(feature = "dtls")]
+    pub(crate) fn proved(&mut self, heard: Heard) {
+        self.unheard = heard.0;
+        self.heard();
+    }
+
     /// Finds out whether the system would use another address for the server now. When it has none,
     /// such as without a network, that is no other.
     fn check_address(&mut self) {
@@ -290,6 +398,10 @@ impl UdpConnection {
         }
     }
 }
+
+/// What to note once a server has proved itself.
+#[cfg(feature = "dtls")]
+pub(crate) struct Heard(Option<Known>);
 
 /// Whether a server can answer to this address of the device. It cannot to one of a smaller scope
 /// than its own (RFC 4007, section 9), such as a link-local one, unless it is on that link itself.
@@ -536,29 +648,37 @@ mod local {
                 .address
                 .and_then(|address| socket_address(&address))
                 .ok_or(io::ErrorKind::InvalidData)?;
-            let mut local = None;
-            let mut is_shared = false;
-            for control in message.cmsgs()? {
-                match control {
-                    ControlMessageOwned::Ipv4PacketInfo(info) => {
-                        // The address of ours for it, which is another one than it was sent to when
-                        // that is a multicast or a broadcast one.
-                        is_shared |= info.ipi_addr.s_addr != info.ipi_spec_dst.s_addr;
-                        let bits = u32::from_be(info.ipi_spec_dst.s_addr);
-                        // An IPv6 socket needs the mapped one, which it has too.
-                        local.get_or_insert(IpAddr::V4(Ipv4Addr::from_bits(bits)));
-                    }
-                    ControlMessageOwned::Ipv6PacketInfo(info) => {
-                        let sent_to = IpAddr::V6(info.ipi6_addr.s6_addr.into());
-                        is_shared |= sent_to.to_canonical().is_multicast();
-                        local = Some(sent_to);
-                    }
-                    _ => {}
-                }
-            }
+            let (local, is_shared) = sent_to(message.cmsgs()?);
             Ok((!is_shared).then_some((message.bytes, UdpPeer { address, local })))
         };
         socket.async_io(Interest::READABLE, receive).await
+    }
+
+    /// The address of ours that a datagram was sent to, and whether it was to others too.
+    pub(super) fn sent_to(
+        controls: impl Iterator<Item = ControlMessageOwned>,
+    ) -> (Option<IpAddr>, bool) {
+        let mut local = None;
+        let mut is_shared = false;
+        for control in controls {
+            match control {
+                ControlMessageOwned::Ipv4PacketInfo(info) => {
+                    // The address of ours for it, which is another one than it was sent to when that is
+                    // a multicast or a broadcast one.
+                    is_shared |= info.ipi_addr.s_addr != info.ipi_spec_dst.s_addr;
+                    let bits = u32::from_be(info.ipi_spec_dst.s_addr);
+                    // An IPv6 socket needs the mapped one, which it has too.
+                    local.get_or_insert(IpAddr::V4(Ipv4Addr::from_bits(bits)));
+                }
+                ControlMessageOwned::Ipv6PacketInfo(info) => {
+                    let address = IpAddr::V6(info.ipi6_addr.s6_addr.into());
+                    is_shared |= address.to_canonical().is_multicast();
+                    local = Some(address);
+                }
+                _ => {}
+            }
+        }
+        (local, is_shared)
     }
 
     pub async fn send(socket: &UdpSocket, to: &UdpPeer, datagram: &[u8]) -> io::Result<()> {
@@ -645,7 +765,7 @@ mod tests {
         let address = server.local_addr().unwrap();
         drop(server);
         let connector = UdpConnector::new(&address.to_string()).unwrap();
-        let mut connection = connector.connect().await.unwrap();
+        let mut connection = connector.connect(ProtocolVersion::V1_1).await.unwrap();
         connection.send(b"refused").await.unwrap();
         let server = UdpSocket::bind(address).await.unwrap();
         connection.send(b"taken").await.unwrap();
@@ -704,17 +824,48 @@ mod tests {
         }
     }
 
+    // No multicast goes over the loopback device with IPv6, so this is what the socket says of one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_datagram_by_multicast_is_known_with_ipv6_too() {
+        use nix::{libc, sys::socket::ControlMessageOwned};
+        for (to, is_shared) in [
+            ("ff02::fd", true),
+            ("ff05::fd", true),
+            ("::ffff:224.0.1.187", true),
+            ("2001:db8::1", false),
+            ("::ffff:192.0.2.1", false),
+        ] {
+            let address: std::net::Ipv6Addr = to.parse().unwrap();
+            let info = libc::in6_pktinfo {
+                ipi6_addr: libc::in6_addr {
+                    s6_addr: address.octets(),
+                },
+                ipi6_ifindex: 0,
+            };
+            let control = ControlMessageOwned::Ipv6PacketInfo(info);
+            let sent_to = local::sent_to([control].into_iter());
+            assert_eq!(sent_to, (Some(address.into()), is_shared), "{to}");
+        }
+    }
+
     #[test]
     fn a_connector_says_which_host_it_is_for() {
         for (server, host) in [("a.example:1", "a.example"), ("[::1]:1", "::1")] {
             let connector = UdpConnector::new(server).unwrap();
             assert_eq!(connector.server_host(), Some(host));
+            let uri = format!("coap://{server}");
+            assert_eq!(connector.server_uri(), Some(&*uri));
+            assert!(!connector.is_secure());
         }
         let account = |uri: &str| {
             let account = SecurityAccount::server(1, uri, Credentials::None);
             crate::AccountConnector::new(&account).unwrap()
         };
-        assert_eq!(account("coap://a.example").server_host(), Some("a.example"));
+        let account = account("coap://a.example/b");
+        assert_eq!(account.server_host(), Some("a.example"));
+        assert_eq!(account.server_uri(), Some("coap://a.example/b"));
+        assert!(!account.is_secure());
     }
 
     #[test]

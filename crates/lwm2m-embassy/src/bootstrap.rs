@@ -1,27 +1,31 @@
-use alloc::vec::Vec;
-use core::{fmt, mem, task::Poll, time::Duration};
+use alloc::{borrow::Cow, vec::Vec};
+use core::{fmt, mem, time::Duration};
 
-use embassy_futures::{
-    poll_once,
-    select::{select, select3},
-};
-use embassy_net::{
-    IpAddress, IpEndpoint, Stack,
-    udp::{PacketMetadata, UdpSocket},
-};
+use embassy_futures::select::{select, select3};
+use embassy_net::{IpAddress, IpEndpoint, Stack, udp::PacketMetadata};
 use embassy_time::{Instant, Timer};
 use lwm2m_client::{
-    Objects,
+    Objects, ServerUri,
     bootstrap::{self, Changes, Config, Event, Failure, Inconsistency, ServerAccount, StoredError},
     objects::{Credentials, SecurityAccount},
 };
-use lwm2m_core::{bootstrap::BootstrapRequest, random::Random, registration::ParameterError};
+#[cfg(feature = "raw-public-keys")]
+use lwm2m_core::bootstrap::{CertificateUsage, Matching};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    random::Random,
+    registration::{ParameterError, ProtocolVersion},
+};
 
+#[cfg(feature = "dtls")]
+use crate::link::Last;
+#[cfg(feature = "dtls")]
+use crate::{DtlsFailure, PreSharedKey};
+#[cfg(feature = "raw-public-keys")]
+use crate::{DtlsKeys, PublicKeyIdentifier, RawKeyPair, RawPublicKey, RawPublicKeys};
 use crate::{
-    client::{
-        Buffers, DATAGRAMS, default_client_config, is_from, is_sent, own_address, until,
-        until_changed,
-    },
+    client::{Buffers, DATAGRAMS, default_client_config, own_address, until, until_changed},
+    link::{Arrived, Link, Machine, Remote},
     time::{instant, now},
 };
 
@@ -30,12 +34,25 @@ use crate::{
 /// time.
 const LINGER: embassy_time::Duration = embassy_time::Duration::from_secs(5);
 
-/// How long the last datagrams have to leave. The network stack asks again for the address of a
-/// neighbour after a second.
+/// How long the last datagrams have to leave, such as the end of a DTLS session. The network stack
+/// asks again for the address of a neighbour after a second.
 const FAREWELL: embassy_time::Duration = embassy_time::Duration::from_secs(3);
 
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
 const COAP_PORT: u16 = 5683;
+
+/// The port of a `coaps` URI that has none (RFC 7252, section 6.2).
+#[cfg(feature = "dtls")]
+const COAPS_PORT: u16 = 5684;
+
+/// The number of TLS_PSK_WITH_AES_128_CCM_8 in the registry of IANA (LwM2M Core 1.1, table E.1-2,
+/// resource 16).
+#[cfg(feature = "dtls")]
+const PSK_AES128_CCM_8: u16 = 0xC0A8;
+
+/// The same of TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8.
+#[cfg(feature = "raw-public-keys")]
+const ECDHE_ECDSA_AES128_CCM_8: u16 = 0xC0AE;
 
 /// The specifications' values, except that the device never gives up, and keeps less than
 /// [`Config::default`] does.
@@ -51,9 +68,13 @@ const COAP_PORT: u16 = 5683;
 /// the device bootstrap again and again could have it keep more each time.
 ///
 /// The accounts of a server are some 20 values and 800 bytes of that, so this is enough for two or
-/// three servers with pre-shared keys. Make `max_values`, `max_configuration_size`, `transfers.max_request_body` and
-/// `max_stored_size` larger for more, for certificates, or for other objects that the bootstrap
-/// server is to write.
+/// three servers with pre-shared keys. With raw public keys they are 950 bytes when the bootstrap server
+/// writes 11 values for each, as ours does, and three servers fit. When it writes all 23 values that
+/// there are, they are 1.3 KiB and only two fit: three need a `max_values` of 70 and a
+/// `max_stored_size` of 5 KiB. Each server also needs a socket: see [`Endpoint`](crate::Endpoint).
+///
+/// Make `max_values`, `max_configuration_size`, `transfers.max_request_body` and `max_stored_size`
+/// larger for more, for certificates, or for other objects that the bootstrap server is to write.
 ///
 /// [`Config::protected`] of it turns on what protects the device and breaks a rule of the
 /// specification.
@@ -137,8 +158,12 @@ pub struct Bootstrapped {
 /// device does that. An [`Endpoint`](crate::Endpoint) does so by itself, and registers with the
 /// servers. This is for an application that does it in its own way.
 ///
-/// There is no DTLS in this crate yet. So the keys that a bootstrap server gives are sent in the
-/// clear, and anyone on the path can read them, or send the device to a server of their own.
+/// Give the device a key for the bootstrap server, and reach it over [DTLS](crate#dtls). Without
+/// that the keys that it gives are sent in the clear, and anyone on the path can read them, or send
+/// the device to a server of their own.
+///
+/// The device in this example has no DTLS. With it, `address` gives a [`Remote`] for the accounts
+/// that `coaps_server` takes.
 ///
 /// This device bootstraps when it has no server that it can reach, and when its server tells it to.
 /// It has one server at a time, and addresses that need no name server.
@@ -254,11 +279,71 @@ pub struct Bootstrapped {
 /// ```
 pub struct Bootstrap<R> {
     machine: bootstrap::Bootstrap<R>,
+    version: ProtocolVersion,
     /// The server of the last run, and the device's address then.
     last: Option<(IpEndpoint, IpAddress)>,
-    /// Whether the server has begun to configure the device in the last run, so that the next has to
-    /// begin anew, on its new socket.
-    has_begun: bool,
+    /// Whether nothing of the last run goes on in the next: the server has begun to configure the
+    /// device, or there was a key, so that the next has another DTLS session.
+    begins_anew: bool,
+    #[cfg(feature = "dtls")]
+    dtls_failure: Option<DtlsFailure>,
+    /// The last session with the server.
+    #[cfg(feature = "dtls")]
+    last_session: Last,
+}
+
+/// A run, and the objects that it is for.
+struct Running<'a, O, R> {
+    bootstrap: &'a mut Bootstrap<R>,
+    objects: &'a mut O,
+}
+
+impl<O: Objects, R: Random> Machine for Running<'_, O, R> {
+    #[cfg(feature = "dtls")]
+    fn random(&mut self, bytes: &mut [u8]) {
+        self.bootstrap.machine.fill_random(bytes);
+    }
+
+    #[cfg(feature = "dtls")]
+    fn last_session(&mut self) -> &mut Last {
+        &mut self.bootstrap.last_session
+    }
+
+    fn arrived(&mut self, arrived: Arrived<'_>) {
+        let machine = &mut self.bootstrap.machine;
+        match arrived {
+            Arrived::Datagram(datagram) => machine.receive(datagram, self.objects, now()),
+            #[cfg(feature = "dtls")]
+            Arrived::Connected => {
+                self.bootstrap.dtls_failure = None;
+                machine.reconnected(now());
+            }
+            #[cfg(feature = "dtls")]
+            Arrived::Failed {
+                was_connected,
+                failure,
+            } => {
+                self.bootstrap.dtls_failure = Some(failure);
+                // When there was none, the request is sent again, and tries again.
+                if was_connected {
+                    machine.disconnected(now());
+                }
+            }
+            // The bootstrap server has no instance of the Server object to note it in.
+            #[cfg(feature = "dtls")]
+            Arrived::Alert(_) => {}
+        }
+    }
+}
+
+impl<O: Objects, R: Random> Running<'_, O, R> {
+    fn transmit(&mut self, link: &mut Link<'_>, buffer: &mut [u8]) {
+        while let Some(datagram) = self.bootstrap.machine.poll_transmit(now()) {
+            if !link.send(&datagram, buffer, self) {
+                self.bootstrap.machine.not_sent(&datagram);
+            }
+        }
+    }
 }
 
 impl<R: Random> Bootstrap<R> {
@@ -267,30 +352,51 @@ impl<R: Random> Bootstrap<R> {
     /// Start from [`default_bootstrap_config`] for `config`: with [`Config::default`] the bootstrap
     /// server can make the device hold more than most microcontrollers have.
     ///
-    /// `random` is the device's cryptographically secure source, such as its hardware one.
+    /// `random` is the device's cryptographically secure source, such as its hardware one. Clones of
+    /// it, such as for another client, have to draw from the same source and not repeat its numbers.
     pub fn new(
         parameters: BootstrapRequest,
         config: Config,
         random: R,
     ) -> Result<Self, ParameterError> {
+        let version = config.version;
         let machine = bootstrap::Bootstrap::new(parameters, config, random)?;
         // The application has the objects back by the time that is over.
         let machine = machine.store_first().leave_account();
         Ok(Self {
             machine,
+            version,
             last: None,
-            has_begun: false,
+            begins_anew: false,
+            #[cfg(feature = "dtls")]
+            dtls_failure: None,
+            #[cfg(feature = "dtls")]
+            last_session: Last::default(),
         })
     }
 
+    /// Why there was no DTLS session with the bootstrap server: the last one failed, or could not be
+    /// made. `None` once there was one.
+    #[cfg(feature = "dtls")]
+    pub fn dtls_failure(&self) -> Option<DtlsFailure> {
+        self.dtls_failure
+    }
+
+    /// Whether it has a session for the next handshake to go on with. It is for tests.
+    #[cfg(feature = "dtls")]
+    #[doc(hidden)]
+    pub fn has_kept_session(&self) -> bool {
+        self.last_session.is_there()
+    }
+
     /// Makes one attempt to bootstrap with the server at this address, over CoAP without security,
-    /// and says how it ended.
+    /// or with a key over [DTLS](crate#dtls), and says how it ended: see [`Remote`].
     ///
     /// Run it again after [`BootstrapError::Failed`] or [`BootstrapError::NotStored`], with the same
     /// objects. It waits until the time that said, and tries again with a new socket. When the server
-    /// acknowledged nothing it waits for 247 seconds from the first message, if that is longer
-    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)). In between the application can do something
-    /// else, or ask for the address of the server again. That wait counts on when the future is
+    /// acknowledged nothing it waits for 247 seconds from the first message, if that is longer and there
+    /// is no key ([`nstart`](lwm2m_core::exchange::Params::nstart)). In between the application can do
+    /// something else, or ask for the address of the server again. That wait counts on when the future is
     /// dropped, so that a device does not ask too often. After any other end, or when the last
     /// attempt has failed, the next run starts over. To start over before that, make a new `Bootstrap`.
     ///
@@ -325,24 +431,42 @@ impl<R: Random> Bootstrap<R> {
     pub async fn run<O: Objects, E, const N: usize>(
         &mut self,
         stack: Stack<'_>,
-        server: impl Into<IpEndpoint>,
+        server: impl Into<Remote>,
         buffers: &mut Buffers<N>,
         objects: &mut O,
         store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
     ) -> Result<Bootstrapped, BootstrapError<E>> {
-        let server = server.into();
+        let Buffers {
+            received,
+            sent,
+            datagram,
+        } = buffers;
+        let mut received_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
+        let mut sent_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
+        let mut link = Link::new(
+            stack,
+            &mut received_metadata,
+            received.as_flattened_mut(),
+            &mut sent_metadata,
+            sent.as_flattened_mut(),
+        );
+        link.open(server.into(), self.version);
+
         let Self {
             machine,
             last,
-            has_begun,
-        } = self;
+            begins_anew,
+            ..
+        } = &mut *self;
         // What is left of a run that was dropped. If the server had begun, that attempt failed, also
         // when it was being stored.
         machine.not_stored(now());
         // The next attempt asks the same server from the same address, so it waits for the last request
-        // as if there had been no new socket.
-        let begins_anew = mem::take(has_begun) || !machine.has_outstanding(now());
-        *last = last.filter(|(asked, _)| *asked == server && !begins_anew);
+        // as if there had been no new socket. In another DTLS session nothing can acknowledge that
+        // (RFC 7252, section 9.1.1).
+        let is_over = mem::replace(begins_anew, !link.is_plain()) || !link.is_plain();
+        let goes_on = machine.has_outstanding(now()) && !is_over;
+        *last = last.filter(|(asked, _)| *asked == link.server && goes_on);
         if last.is_none() {
             machine.reconnected(now());
         }
@@ -352,54 +476,69 @@ impl<R: Random> Bootstrap<R> {
             started.map_err(|_| BootstrapError::NoAccount)?;
         }
 
-        let Buffers {
-            received,
-            sent,
-            datagram,
-        } = buffers;
-        let mut received_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
-        let mut sent_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
-        let mut socket = UdpSocket::new(
-            stack,
-            &mut received_metadata,
-            received.as_flattened_mut(),
-            &mut sent_metadata,
-            sent.as_flattened_mut(),
-        );
-        let bound = socket.bind(0);
-        debug_assert!(bound.is_ok(), "a new socket can be bound to a free port");
+        let run = Running {
+            bootstrap: self,
+            objects,
+        };
+        let result = run.attempt(stack, &mut link, datagram, store).await;
+        link.close(datagram);
+        // What has not left by the time that the socket is dropped is lost.
+        select(link.flush(), Timer::after(FAREWELL)).await;
+        result
+    }
+}
 
+impl<O: Objects, R: Random> Running<'_, O, R> {
+    async fn attempt<E>(
+        mut self,
+        stack: Stack<'_>,
+        link: &mut Link<'_>,
+        buffer: &mut [u8],
+        store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
+    ) -> Result<Bootstrapped, BootstrapError<E>> {
         let mut address = None;
         // Whether the server configures the device.
         let mut configuring = false;
         let mut inconsistency = None;
         let done = 'attempt: loop {
-            let own = own_address(&stack, &server);
+            let own = own_address(&stack, &link.server);
             if own != address {
                 address = own;
+                link.address = own;
                 if let Some(own) = own {
+                    let last = self.bootstrap.last.map(|(_, last)| last);
+                    link.network_is_back(last == Some(own), &mut self);
+                    let machine = &mut self.bootstrap.machine;
                     let goes_on = configuring || machine.has_outstanding(now());
-                    if last.is_some_and(|(_, last)| own != last || !goes_on) {
+                    if last.is_some_and(|last| own != last || !goes_on) {
                         machine.reconnected(now());
                     }
-                    *last = Some((server, own));
+                    self.bootstrap.last = Some((link.server, own));
                 }
             }
             if address.is_none() && !configuring {
                 // The time of a request that is not sent does not begin.
-                until_changed(&stack, &server, address).await;
+                #[cfg(feature = "dtls")]
+                let timeout = (link.handle_timeout_offline(buffer, &mut self).into_iter())
+                    .chain(self.bootstrap.last_session.forget_old(now()))
+                    .min();
+                #[cfg(not(feature = "dtls"))]
+                let timeout = None;
+                select(until_changed(&stack, &link.server, address), until(timeout)).await;
                 continue;
             }
 
-            receive(machine, &socket, (&server, address), datagram, objects);
+            while link.receive(buffer, &mut self) {}
+            link.handle_timeout(buffer, &mut self);
+            let machine = &mut self.bootstrap.machine;
             if machine.poll_timeout().is_some_and(|at| at <= now()) {
-                machine.handle_timeout(objects, now());
+                machine.handle_timeout(self.objects, now());
             }
             while let Some(event) = machine.poll_event() {
                 match event {
                     Event::Started => {
                         configuring = true;
-                        *has_begun = true;
+                        self.bootstrap.begins_anew = true;
                     }
                     Event::Inconsistent(what) => inconsistency = Some(what),
                     Event::Finished {
@@ -418,7 +557,7 @@ impl<R: Random> Bootstrap<R> {
                         failure, retry_at, ..
                     } => {
                         // It may be the acknowledgement of why it failed.
-                        transmit_all(machine, &mut socket, &server, address.is_some()).await;
+                        self.transmit(link, buffer);
                         return Err(BootstrapError::Failed {
                             failure,
                             inconsistency,
@@ -428,16 +567,21 @@ impl<R: Random> Bootstrap<R> {
                     _ => {}
                 }
             }
-            transmit(machine, &socket, &server, address.is_some());
+            self.transmit(link, buffer);
+            let timeout = self.bootstrap.machine.poll_timeout().into_iter();
+            #[cfg(feature = "dtls")]
+            let timeout = timeout.chain(self.bootstrap.last_session.forget_old(now()));
+            let timeout = timeout.chain(link.poll_timeout()).min();
             select3(
-                socket.wait_recv_ready(),
-                until(machine.poll_timeout()),
-                until_changed(&stack, &server, address),
+                link.wait_receive_ready(),
+                until(timeout),
+                until_changed(&stack, &link.server, address),
             )
             .await;
         };
 
-        let stored = store(&done, objects).await;
+        let stored = store(&done, self.objects).await;
+        let machine = &mut self.bootstrap.machine;
         if let Err(error) = stored {
             machine.not_stored(now());
             let retry_at = match machine.poll_event() {
@@ -446,11 +590,12 @@ impl<R: Random> Bootstrap<R> {
             };
             return Err(BootstrapError::NotStored { error, retry_at });
         }
-        if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, objects, now()) {
+        if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, self.objects, now())
+        {
             // An object is not what it was, though nobody else has it.
-            let is_up = own_address(&stack, &server).is_some();
-            transmit_all(machine, &mut socket, &server, is_up).await;
-            let retry_at = match machine.poll_event() {
+            link.address = own_address(&stack, &link.server);
+            self.transmit(link, buffer);
+            let retry_at = match self.bootstrap.machine.poll_event() {
                 Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
                 _ => None,
             };
@@ -463,102 +608,122 @@ impl<R: Random> Bootstrap<R> {
         let end = Instant::now() + LINGER;
         while Instant::now() < end {
             // The server has no more rights, so nothing gets to any object.
-            let own = own_address(&stack, &server);
-            receive(machine, &socket, (&server, own), datagram, objects);
-            let is_up = own.is_some();
-            transmit(machine, &socket, &server, is_up);
-            select(socket.wait_recv_ready(), Timer::at(end)).await;
+            link.address = own_address(&stack, &link.server);
+            while link.receive(buffer, &mut self) {}
+            if link.take_failed() {
+                // The server has ended the session, so it does not ask again.
+                break;
+            }
+            self.transmit(link, buffer);
+            select(link.wait_receive_ready(), Timer::at(end)).await;
         }
         Ok(done)
     }
 }
 
-/// Takes the datagrams there are.
-fn receive<R: Random>(
-    machine: &mut bootstrap::Bootstrap<R>,
-    socket: &UdpSocket<'_>,
-    (server, address): (&IpEndpoint, Option<IpAddress>),
-    buffer: &mut [u8],
-    objects: &mut dyn Objects,
-) {
-    while let Poll::Ready(received) = poll_once(socket.recv_from(buffer)) {
-        if let Ok((length, from)) = received
-            && is_from(&from, server, address)
-        {
-            let datagram = buffer.get(..length).unwrap_or_default();
-            machine.receive(datagram, objects, now());
-        }
-    }
-}
-
-/// Sends what there is to send. One that there is no network or no room for is lost, as it may be
-/// on its way.
-fn transmit<R: Random>(
-    machine: &mut bootstrap::Bootstrap<R>,
-    socket: &UdpSocket<'_>,
-    server: &IpEndpoint,
-    is_up: bool,
-) {
-    loop {
-        let now = now();
-        let Some(datagram) = machine.poll_transmit(now) else {
-            break;
-        };
-        if !is_up || !is_sent(socket, &datagram, *server) {
-            machine.not_sent(&datagram);
-        }
-    }
-}
-
-/// Does the same, and waits until it has left. What has not by the time that the socket is dropped is
-/// lost.
-async fn transmit_all<R: Random>(
-    machine: &mut bootstrap::Bootstrap<R>,
-    socket: &mut UdpSocket<'_>,
-    server: &IpEndpoint,
-    is_up: bool,
-) {
-    transmit(machine, socket, server, is_up);
-    select(socket.flush(), Timer::after(FAREWELL)).await;
-}
-
 /// The host and the port of a server that the device has an account of, for
 /// [`Client::run`](crate::Client::run) and [`Bootstrap::run`].
 ///
-/// The host is an address, or a name to ask a name server for. An IPv6 address has no brackets.
+/// The host is an address, or a name to ask a name server for. An IPv6 address has no brackets. The
+/// [`Endpoint`](crate::Endpoint) knows the path and the query of the URI. A [`Client`](crate::Client) has
+/// to be told ([`set_server_uri`](crate::Client::set_server_uri)).
 ///
-/// `None` when the server cannot be reached with this crate: the URI is malformed or not of `coap`,
-/// or there are credentials. Do not connect to it in another way then, as that would be without the
-/// security that the account asks for.
-pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
-    let (scheme, rest) = account.uri.split_once("://")?;
-    if account.credentials != Credentials::None || !scheme.eq_ignore_ascii_case("coap") {
+/// `None` when the server cannot be reached without security: the URI is malformed or not of
+/// `coap`, or there are credentials. Do not connect to it in this way then, as that would be without
+/// the security that the account asks for. With the [feature](crate#features) `dtls`, ask
+/// `coaps_server` too, or `dtls_server` with `raw-public-keys`.
+pub fn coap_server(account: &SecurityAccount) -> Option<(Cow<'_, str>, u16)> {
+    match account.credentials {
+        Credentials::None => host_and_port(&account.uri, "coap", COAP_PORT),
+        _ => None,
+    }
+}
+
+/// The host, the port and the key of a server that the device has an account of, for
+/// [`Remote::secure`]. The host is as for [`coap_server`].
+///
+/// The key has the name in SNI (`/0/x/14`), if there is one, and the server is then asked for that
+/// (LwM2M Core 1.1, appendix E.1): see [`PreSharedKey::with_server_name`], also for who can read it. The
+/// host in the URI is not asked for in its place. RFC 7252, section 9.1.3, says that devices should
+/// support SNI, so that a host with several servers knows which keys to use. But LwM2M asks for it only
+/// with certificates (LwM2M Transport 1.1, section 5.2.8.3), and it tells whoever listens which server is
+/// meant. A server that needs it has its name in the account.
+///
+/// `None` when the server cannot be reached over DTLS with this crate: the URI is malformed or not
+/// of `coaps`, the credentials are not a pre-shared key, it is not one that [`PreSharedKey`] takes, SNI
+/// is neither a DNS name nor an IP address, or the account has cipher suites (`/0/x/16`) without
+/// TLS_PSK_WITH_AES_128_CCM_8, the only one here. For raw public keys there is `dtls_server`, with the
+/// [feature](crate#features) `raw-public-keys`.
+#[cfg(feature = "dtls")]
+pub fn coaps_server(account: &SecurityAccount) -> Option<(Cow<'_, str>, u16, PreSharedKey)> {
+    let Credentials::PreSharedKey { identity, key } = &account.credentials else {
+        return None;
+    };
+    let (host, port) = host_and_port(&account.uri, "coaps", COAPS_PORT)?;
+    let options = &account.handshake;
+    if !options.cipher_suites.is_empty() && !options.cipher_suites.contains(&PSK_AES128_CCM_8) {
         return None;
     }
-    // An empty path is the same as none.
-    let authority = rest.strip_suffix('/').unwrap_or(rest);
-    if authority.contains(['/', '?', '#', '@', '%']) {
+    let mut key = PreSharedKey::new(identity.as_slice(), key.as_slice()).ok()?;
+    if let Some(name) = &options.server_name {
+        key = key.with_server_name(name).ok()?;
+    }
+    Some((host, port, key))
+}
+
+/// The host, the port and the keys of a server that the device has an account of, for
+/// [`Remote::secure`]: those that [`coaps_server`] gives, and raw public keys (1 in `/0/x/2`).
+///
+/// With raw public keys it is `None` too when a key is not one that [`RawPublicKey`] and [`RawKeyPair`]
+/// take, when Matching Type (`/0/x/13`) says that the account has a hash of the server's key other than the
+/// SHA-256 one, when that is not 32 bytes long, when Certificate Usage (`/0/x/15`) is not that of the server's own key, or when the account
+/// has cipher suites (`/0/x/16`) without TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8. SNI (`/0/x/14`) is as in
+/// `coaps_server`.
+#[cfg(feature = "raw-public-keys")]
+pub fn dtls_server(account: &SecurityAccount) -> Option<(Cow<'_, str>, u16, DtlsKeys)> {
+    let Credentials::RawPublicKey {
+        public_key,
+        private_key,
+        server_public_key,
+    } = &account.credentials
+    else {
+        return coaps_server(account).map(|(host, port, key)| (host, port, key.into()));
+    };
+    let (host, port) = host_and_port(&account.uri, "coaps", COAPS_PORT)?;
+    let options = &account.handshake;
+    // The other usages are about who has signed a certificate.
+    if options.usage != CertificateUsage::DomainIssuedCertificate
+        || !(options.cipher_suites.is_empty()
+            || options.cipher_suites.contains(&ECDHE_ECDSA_AES128_CCM_8))
+    {
         return None;
     }
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(rest) => {
-            let (host, port) = rest.split_once(']')?;
-            host.parse::<core::net::Ipv6Addr>().ok()?;
-            let port = match port {
-                "" => port,
-                _ => port.strip_prefix(':')?,
-            };
-            (host, port)
+    let own = RawPublicKey::new(public_key.as_slice()).ok()?;
+    let own = RawKeyPair::new(own, private_key.as_slice()).ok()?;
+    let server = server_public_key.as_slice();
+    let mut keys = match options.matching {
+        Matching::Exact => RawPublicKeys::new(own, RawPublicKey::new(server).ok()?),
+        Matching::Sha256 => {
+            let hash = server.try_into().ok()?;
+            RawPublicKeys::with_identifier(own, PublicKeyIdentifier::of_hash(hash))
         }
-        None => authority.split_once(':').unwrap_or((authority, "")),
+        _ => return None,
     };
-    let port = match port {
-        "" => COAP_PORT,
-        // The parser of numbers takes a sign.
-        _ if !port.bytes().all(|byte| byte.is_ascii_digit()) => return None,
-        _ => port.parse().ok().filter(|port| *port != 0)?,
-    };
-    (!host.is_empty()).then_some((host, port))
+    if let Some(name) = &options.server_name {
+        keys = keys.with_server_name(name).ok()?;
+    }
+    Some((host, port, keys.into()))
+}
+
+/// What the URI of a server says, if it is of this scheme.
+fn host_and_port<'a>(
+    uri: &'a str,
+    expected_scheme: &str,
+    default_port: u16,
+) -> Option<(Cow<'a, str>, u16)> {
+    let uri = ServerUri::parse(uri)?;
+    let is_expected = uri.scheme.eq_ignore_ascii_case(expected_scheme);
+    is_expected.then(|| (uri.host, uri.port.unwrap_or(default_port)))
 }
 
 #[cfg(test)]
@@ -582,7 +747,8 @@ mod tests {
             ("coap://192.0.2.1:0", None),
             ("coap://192.0.2.1:+1", None),
             ("coap://192.0.2.1:65536", None),
-            ("coap://192.0.2.1/rd", None),
+            ("coap://a%2Eexample/path?query", Some(("a.example", 5683))),
+            ("coap://192.0.2.1#rd", None),
             ("coap://me@192.0.2.1", None),
             ("coap://2001:db8::1", None),
             ("coap://[2001:db8::1", None),
@@ -590,7 +756,9 @@ mod tests {
             ("coap://[example.com]", None),
         ] {
             let account = SecurityAccount::server(1, uri, Credentials::None);
-            assert_eq!(coap_server(&account), expected, "{uri}");
+            let server = coap_server(&account);
+            let server = server.as_ref().map(|(host, port)| (&**host, *port));
+            assert_eq!(server, expected, "{uri}");
         }
     }
 
@@ -604,5 +772,147 @@ mod tests {
             let account = SecurityAccount::server(1, uri, key.clone());
             assert_eq!(coap_server(&account), None);
         }
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn a_server_is_reached_with_its_key_over_dtls_only() {
+        let key = |key: &[u8]| Credentials::PreSharedKey {
+            identity: vec![1],
+            key: key.to_vec(),
+        };
+        let find = |uri, credentials| {
+            let account = SecurityAccount::server(1, uri, credentials);
+            coaps_server(&account).map(|(host, port, _)| (host.into_owned(), port))
+        };
+        for (uri, port) in [
+            ("coaps://192.0.2.1", 5684),
+            ("COAPS://192.0.2.1:1234", 1234),
+        ] {
+            assert_eq!(find(uri, key(&[2; 16])), Some(("192.0.2.1".into(), port)));
+        }
+        assert_eq!(find("coap://192.0.2.1", key(&[2; 16])), None);
+        assert_eq!(find("coaps://192.0.2.1", key(&[])), None);
+        assert_eq!(find("coaps://192.0.2.1", Credentials::None), None);
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn the_name_of_a_server_is_that_in_its_account_and_not_its_host() {
+        let named = |name: Option<&str>| {
+            let key = Credentials::PreSharedKey {
+                identity: b"dev".to_vec(),
+                key: vec![2; 16],
+            };
+            let mut account = SecurityAccount::server(1, "coaps://example.com", key);
+            account.handshake.server_name = name.map(Into::into);
+            coaps_server(&account).map(|(_, _, key)| alloc::format!("{key:?}"))
+        };
+        let without = Some(r#"PreSharedKey { identity: "dev", .. }"#.into());
+        assert_eq!(named(None), without);
+        assert_eq!(named(Some("192.0.2.1")), without);
+        let with = r#"PreSharedKey { identity: "dev", server_name: "lwm2m.example.com", .. }"#;
+        assert_eq!(named(Some("lwm2m.example.com")), Some(with.into()));
+        assert_eq!(named(Some("two words")), None);
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn a_server_is_not_reached_with_another_cipher_suite_than_its_account_has() {
+        let is_reached = |suites: &[u16]| {
+            let key = Credentials::PreSharedKey {
+                identity: vec![1],
+                key: vec![2; 16],
+            };
+            let mut account = SecurityAccount::server(1, "coaps://192.0.2.1", key);
+            account.handshake.cipher_suites = suites.into();
+            coaps_server(&account).is_some()
+        };
+        assert!(is_reached(&[]) && is_reached(&[0xC0AE, 0xC0A8]));
+        // TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256.
+        assert!(!is_reached(&[0xCCAC]));
+    }
+
+    /// LwM2M Core 1.1, appendix E.1, and LwM2M Transport 1.1, section 5.2.8.2.
+    #[cfg(feature = "raw-public-keys")]
+    #[test]
+    fn a_server_is_reached_with_raw_public_keys_if_the_account_has_all_of_them() {
+        use lwm2m_core::bootstrap::{CertificateUsage::*, Matching};
+        use p256::{SecretKey, pkcs8::EncodePrivateKey, pkcs8::EncodePublicKey};
+
+        let key = |number| SecretKey::from_slice(&[number; 32]).unwrap();
+        let public = |number| {
+            let der = key(number).public_key().to_public_key_der();
+            der.unwrap().into_vec()
+        };
+        let private = |number| key(number).to_pkcs8_der().unwrap().as_bytes().to_vec();
+        let account = |own, secret, server| {
+            let credentials = Credentials::RawPublicKey {
+                public_key: own,
+                private_key: secret,
+                server_public_key: server,
+            };
+            SecurityAccount::server(1, "coaps://192.0.2.1", credentials)
+        };
+        let right = account(public(1), private(1), public(2));
+        let found = |account: &SecurityAccount| {
+            dtls_server(account).map(|(host, port, keys)| {
+                assert!(matches!(keys, DtlsKeys::RawPublicKeys(_)));
+                (alloc::string::String::from(host), port)
+            })
+        };
+        let expected = Some(("192.0.2.1".into(), 5684));
+        assert_eq!(found(&right), expected);
+        assert!(coaps_server(&right).is_none());
+        assert!(coap_server(&right).is_none());
+
+        for wrong in [
+            account(public(1), private(3), public(2)),
+            account(vec![1], private(1), public(2)),
+            account(public(1), vec![1], public(2)),
+            account(public(1), private(1), vec![1]),
+        ] {
+            assert_eq!(found(&wrong), None);
+        }
+        let with = |change: &dyn Fn(&mut SecurityAccount)| {
+            let mut account = right.clone();
+            change(&mut account);
+            found(&account)
+        };
+        assert_eq!(with(&|it| it.uri = "coap://192.0.2.1".into()), None);
+        let hashed = |matching, hash: &[u8]| {
+            with(&|it| {
+                it.handshake.matching = matching;
+                let Credentials::RawPublicKey {
+                    server_public_key, ..
+                } = &mut it.credentials
+                else {
+                    panic!("it has raw public keys");
+                };
+                *server_public_key = hash.to_vec();
+            })
+        };
+        assert_eq!(hashed(Matching::Sha256, &[1; 32]), expected);
+        assert_eq!(hashed(Matching::Sha256, &public(2)), None);
+        assert_eq!(hashed(Matching::Sha256, &[1; 31]), None);
+        assert_eq!(hashed(Matching::Sha384, &[1; 48]), None);
+        assert_eq!(hashed(Matching::Sha512, &[1; 64]), None);
+        assert_eq!(with(&|it| it.handshake.usage = CaConstraint), None);
+        let suites = |suites: &[u16]| with(&|it| it.handshake.cipher_suites = suites.to_vec());
+        assert_eq!(suites(&[PSK_AES128_CCM_8]), None);
+        assert_eq!(suites(&[0xC02B, ECDHE_ECDSA_AES128_CCM_8]), expected);
+        let name = |name: &str| with(&|it| it.handshake.server_name = Some(name.into()));
+        assert_eq!(name("example.com"), expected);
+        assert_eq!(name("two words"), None);
+
+        // With a pre-shared key it is what `coaps_server` gives.
+        let mut shared = right.clone();
+        shared.credentials = Credentials::PreSharedKey {
+            identity: vec![1],
+            key: vec![2; 16],
+        };
+        let (host, port, keys) = dtls_server(&shared).unwrap();
+        assert_eq!((&*host, port), ("192.0.2.1", 5684));
+        assert!(matches!(keys, DtlsKeys::PreSharedKey(_)));
     }
 }

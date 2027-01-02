@@ -18,7 +18,7 @@ use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType},
     data::{DataFormat, Node, Value},
     path::Path,
-    registration::Update,
+    registration::{Register, Update},
     status::StatusCode,
 };
 use lwm2m_embassy::instant;
@@ -44,6 +44,32 @@ fn it_registers_and_its_objects_answer_the_server() {
     assert_eq!(world.events(), [Event::Written(ON)]);
     assert!(world.client.with_objects(|(_, light, _)| light.on));
     assert_eq!(world.ask(&Request::read(ON)), Content::Nodes(vec![on]));
+}
+
+/// LwM2M Core 1.1.1, section 7.3.1. Over DTLS it does: see the tests of that.
+#[test]
+fn a_device_without_a_name_does_not_register_without_security() {
+    // Whatever it was told of the server.
+    for uri in [None, Some("coap://a"), Some("coaps://a")] {
+        let mut world = World::new();
+        let mut parameters = Register::new("device", LIFETIME);
+        parameters.endpoint = None;
+        world.replace_client(parameters);
+        world.run_client();
+        world.listen();
+        world.settle();
+        if let Some(uri) = uri {
+            world.client.set_server_uri(uri);
+        }
+        world.client.register();
+        let event = world.until_event(1);
+        let failure = Failure::NoName;
+        assert!(
+            matches!(&event, Event::RegisterFailed { failure: why, .. } if *why == failure),
+            "{uri:?} {event:?}"
+        );
+        assert!(world.registration().is_none());
+    }
 }
 
 #[test]
@@ -525,7 +551,7 @@ fn it_registers_over_ipv6_and_again_with_a_new_address() {
     };
     let mut world = World::new();
     world.server_stack.set_config_v6(config(1));
-    world.server_address = address(1).into();
+    world.remote = (address(1), PORT).into();
     world.run_client();
     world.listen();
     world.client.register();

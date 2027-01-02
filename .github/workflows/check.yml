@@ -39,6 +39,15 @@ jobs:
         run: cargo install cargo-deny --version 0.20.2 --locked
       - run: scripts/check.sh
 
+  # As those have it who depend on lwm2m-tokio. The other jobs have the patch of Cargo.toml.
+  unpatched:
+    name: Without the patch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: scripts/unpatched.sh
+
   msrv:
     name: Oldest supported Rust
     runs-on: ubuntu-24.04
@@ -95,7 +104,7 @@ jobs:
   # Branch protection requires this one, so that a new job needs no change there.
   all-checks:
     name: All checks
-    needs: [check, example, fuzz, leshan, msrv, packages]
+    needs: [check, example, fuzz, leshan, msrv, packages, unpatched]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

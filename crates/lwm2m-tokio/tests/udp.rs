@@ -20,7 +20,7 @@ use lwm2m_core::{
     data::{DataFormat, Node, ValueType},
     observe,
     path::Path,
-    registration::{Register, Update},
+    registration::{ProtocolVersion, Register, Update},
     status::StatusCode,
 };
 use lwm2m_server::{AnyNameFromAnywhere, Config, Event, NamesByAddress, Observe, RequestError};
@@ -778,12 +778,12 @@ struct Slowly {
 impl Connector for Slowly {
     type Connection = <UdpConnector as Connector>::Connection;
 
-    async fn connect(&self) -> io::Result<Self::Connection> {
+    async fn connect(&self, version: ProtocolVersion) -> io::Result<Self::Connection> {
         tokio::time::sleep(self.takes).await;
         if !self.works.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::NetworkUnreachable.into());
         }
-        self.socket.connect().await
+        self.socket.connect(version).await
     }
 }
 

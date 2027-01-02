@@ -5,7 +5,7 @@ use core::cell::Cell;
 
 use lwm2m_client::{
     bootstrap::{self as client, Bootstrap},
-    objects::{Device, Security, SecurityAccount, Server},
+    objects::{AccessControl, Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
     blockwise::{ECHO, Event as Received, Failure, Params},
@@ -75,6 +75,21 @@ fn account() -> Account {
     Account::new(7, "coaps://example.com", credentials)
 }
 
+/// Of a server with a certificate, of which the client only knows a hash.
+fn certified_account() -> Account {
+    let credentials = Credentials::Certificate {
+        certificate: b"certificate".to_vec(),
+        private_key: b"SECRET".to_vec(),
+        server_certificate: [7; 32].to_vec(),
+    };
+    let mut account = Account::new(7, "coaps://192.0.2.1", credentials);
+    account.handshake.matching = Matching::Sha256;
+    account.handshake.server_name = Some("example.com".into());
+    account.handshake.usage = CertificateUsage::TrustAnchorAssertion;
+    account.handshake.cipher_suites = vec![0xC0AE, 0xC02B];
+    account
+}
+
 /// What each endpoint of these tests gets.
 fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, Refusal> {
     let new = Configuration::new;
@@ -85,6 +100,10 @@ fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, 
             .delete(SERVER)
             .server(&account())),
         Some("cbor") => Ok(new().server(&account()).with_format(DataFormat::SenmlCbor)),
+        Some("certified") => Ok(new()
+            .delete(SECURITY)
+            .delete(SERVER)
+            .server(&certified_account())),
         Some("nothing") => Ok(new()),
         Some("large") => {
             let credentials = Credentials::PreSharedKey {
@@ -542,6 +561,37 @@ fn a_client_that_acknowledges_and_does_not_respond_gets_a_byte_a_second() {
     assert!(bytes > 50, "{bytes}");
 }
 
+/// What a client gets in an hour, in bytes, that acknowledges each request and responds to none. It asks
+/// for a bootstrap in a new session each minute.
+fn bytes_over_sessions(mut server: TestServer) -> usize {
+    let mut bytes = 0;
+    for minute in 0..60 {
+        let now = START + Duration::from_secs(u64::from(minute) * 60);
+        server.handle_timeout(now);
+        let mut peer = Peer::new(100 + minute);
+        let (_, mut asked) = peer.bootstrap(&mut server, &["ep=large"], now);
+        while let Some(packet) = asked.take() {
+            bytes += packet.to_bytes().unwrap().len();
+            peer.transfers.acknowledge(&packet);
+            peer.exchange(&mut server, now);
+        }
+        events(&mut server);
+    }
+    bytes
+}
+
+#[test]
+fn a_client_that_does_not_respond_gets_a_byte_a_second_over_all_its_sessions() {
+    // RFC 7252, section 4.7. What is outstanding ends with the session (section 9.1.1), but not that.
+    let mut one = server();
+    one.set_identity(|_| Some(b"dev".to_vec()));
+    let bytes = bytes_over_sessions(one);
+    assert!(bytes > 900 && bytes <= 3600 + 247 + 1100, "{bytes}");
+    // Without an identity each session is a client of its own.
+    let bytes = bytes_over_sessions(server());
+    assert!(bytes > 50_000, "{bytes}");
+}
+
 #[test]
 fn a_client_that_does_not_respond_is_remembered_until_the_next_request_may_go() {
     // RFC 7252, section 4.7.
@@ -756,6 +806,30 @@ fn past_the_limit_a_client_is_told_to_come_back_and_no_session_is_lost() {
     assert_eq!(server.sessions(), 2);
 }
 
+/// RFC 6690, section 4.
+#[test]
+fn the_path_of_a_bootstrap_is_found_at_the_well_known_one() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    for (method, answer, links) in [
+        (RequestType::Get, "2.05", "</bs>"),
+        (RequestType::Post, "4.05", ""),
+    ] {
+        let mut asked = message(method, None, Path::Root);
+        for segment in [".well-known", "core"] {
+            asked.add_option(CoapOption::UriPath, segment.into());
+        }
+        peer.transfers.send(asked).unwrap();
+        let events = peer.exchange(&mut server, START);
+        let [Received::Response(response)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(response.header.get_code(), answer);
+        assert_eq!(response.payload, links.as_bytes());
+    }
+    assert_eq!(server.sessions(), 0);
+}
+
 #[test]
 fn a_datagram_that_is_no_request_does_nothing() {
     let mut server = server();
@@ -802,6 +876,7 @@ fn bootstrapped(
         Security::new(bootstrap),
         Server::new(3, 60),
         Device::default(),
+        AccessControl::default(),
     );
     if endpoint == "asked" {
         // It keeps the account it has, which is whole.
@@ -838,7 +913,7 @@ fn bootstrapped(
 /// Passes messages on until neither has any more.
 fn pass_all(
     client: &mut Bootstrap<fn(&mut [u8])>,
-    objects: &mut (Security, Server, Device),
+    objects: &mut impl lwm2m_client::Objects,
     server: &mut TestServer,
 ) {
     loop {
@@ -881,6 +956,22 @@ fn the_client_of_this_workspace_ends_up_with_the_configuration() {
         let ids: Vec<_> = server.accounts.keys().collect();
         assert_eq!(ids, [&7]);
         assert_eq!(server.accounts[&7].lifetime, 86_400);
+    }
+}
+
+#[test]
+fn the_client_of_this_workspace_learns_how_to_check_a_certificate() {
+    for preferred_format in [
+        None,
+        Some(DataFormat::SenmlCbor),
+        Some(DataFormat::SenmlJson),
+    ] {
+        let version = ProtocolVersion::V1_1;
+        let (security, _) = configure("certified", version, preferred_format);
+        let account = certified_account();
+        let mut expected = SecurityAccount::server(7, account.uri, account.credentials);
+        expected.handshake = account.handshake;
+        assert_eq!(security.accounts[&7], expected);
     }
 }
 

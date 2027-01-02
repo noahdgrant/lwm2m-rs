@@ -524,8 +524,8 @@ pub trait Object {
     /// description. Only the Server object (1) is told, for its TLS-DTLS Alert Code (11). One that
     /// does not have that resource needs nothing here.
     ///
-    /// Anyone on the network can forge one, as often as they like. So do not store it in flash each
-    /// time.
+    /// It may be a warning that ends nothing. Anyone on the network can forge one, as often as they
+    /// like. So do not store it in flash each time.
     fn alert_received(&mut self, _instance: u16, _alert: u8) {}
 
     /// Takes the Binding (7) that the server of this instance has unless something else was set on
@@ -789,13 +789,16 @@ impl Resource {
     /// The same, but that is for the device to say, of an object that a bootstrap server can otherwise
     /// [configure](Definition::configurable). It changes nothing for the other servers.
     ///
-    /// When no server can write it, it is what only the device knows. A Bootstrap-Write of the resource
-    /// gets 4.00. In one of a whole instance it is left out when it is optional, as one that the object
-    /// does not have, and gets 4.00 when it is mandatory. **When a server can write it, a bootstrap server
-    /// can too**, as the specification has it (LwM2M Core 1.1, section 6.1.7.5).
+    /// When no server can write it, it is what only the device knows, such as what a sensor measures. A
+    /// Bootstrap-Write of it is taken, as the specification has it (LwM2M Core 1.1, section 6.1.7.5), and
+    /// the value there is stays that of the device: the object is not told. In an instance that is not
+    /// there it gets 4.00, as the device has no value for it. **When a server can write it,
+    /// a bootstrap server can too**, and the object gets the value.
     ///
     /// With [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a
-    /// bootstrap server can write no resource that is `fixed`, also when a server can.
+    /// bootstrap server can write no resource that is `fixed`, also when a server can. A write of the
+    /// resource gets 4.00. In one of a whole instance it is left out when it is optional, as one that the
+    /// object does not have, and gets 4.00 when it is mandatory.
     pub const fn fixed(mut self) -> Self {
         self.fixed = true;
         self
@@ -896,9 +899,11 @@ impl Resource {
         match contents {
             Contents::Single(value) if !self.multiple => fit(value).map(Contents::Single),
             Contents::Multiple(values) if self.multiple => {
-                let values = values.into_iter();
-                let values = values.map(|(id, value)| Some((id, fit(value)?)));
-                values.collect::<Option<_>>().map(Contents::Multiple)
+                let mut fitted = BTreeMap::new();
+                for (id, value) in values {
+                    fitted.insert(id, fit(value)?);
+                }
+                Some(Contents::Multiple(fitted))
             }
             _ => None,
         }
@@ -949,13 +954,18 @@ impl<T: Into<Value>> From<T> for Contents {
 
 impl<T: Into<Value>> FromIterator<(u16, T)> for Contents {
     fn from_iter<I: IntoIterator<Item = (u16, T)>>(values: I) -> Self {
-        // To collect them would sort them first, and that code takes kilobytes of flash.
-        let mut instances = BTreeMap::new();
-        for (id, value) in values {
-            instances.insert(id, value.into());
-        }
-        Self::Multiple(instances)
+        let values = values.into_iter().map(|(id, value)| (id, value.into()));
+        Self::Multiple(by_id(values))
     }
+}
+
+/// Collects them. `collect` would sort them first, and that code takes kilobytes of flash.
+pub(crate) fn by_id<T>(all: impl IntoIterator<Item = (u16, T)>) -> BTreeMap<u16, T> {
+    let mut by_id = BTreeMap::new();
+    for (id, it) in all {
+        by_id.insert(id, it);
+    }
+    by_id
 }
 
 impl Contents {

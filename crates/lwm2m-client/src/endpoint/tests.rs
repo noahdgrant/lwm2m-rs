@@ -231,8 +231,32 @@ impl Object for Many {
     }
 }
 
+/// An Access Control object of the application's own, without which a device can have only one server when
+/// the feature is not there.
 #[cfg(not(feature = "access-control"))]
-type Things = (Security, ServerObject, Device, Slow, Many);
+struct OwnRights;
+
+#[cfg(not(feature = "access-control"))]
+impl Object for OwnRights {
+    fn definition(&self) -> Definition<'_> {
+        Definition::new(2, &[]).multiple()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        Vec::new()
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Err(Error::Internal)
+    }
+
+    fn delete(&mut self, _: u16, _: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+}
+
+#[cfg(not(feature = "access-control"))]
+type Things = (Security, ServerObject, Device, Slow, Many, OwnRights);
 #[cfg(feature = "access-control")]
 type Things = (
     Security,
@@ -260,6 +284,8 @@ struct World {
     log: Vec<(u64, String)>,
     /// How many bytes of requests they got.
     bytes: usize,
+    /// The last of those.
+    last: Option<Packet>,
     /// The Uri-Host option of each of those.
     hosts: Vec<Option<Vec<u8>>>,
     seen: BTreeSet<(Peer, u16)>,
@@ -310,6 +336,8 @@ impl World {
                 Device::default(),
                 Slow::default(),
                 Many::default(),
+                #[cfg(not(feature = "access-control"))]
+                OwnRights,
                 #[cfg(feature = "access-control")]
                 crate::objects::AccessControl::default(),
                 #[cfg(feature = "access-control")]
@@ -323,6 +351,7 @@ impl World {
             other_configuration: Vec::new(),
             log: Vec::new(),
             bytes: 0,
+            last: None,
             hosts: Vec::new(),
             seen: BTreeSet::new(),
             registers: Vec::new(),
@@ -528,6 +557,7 @@ impl World {
             return;
         };
         self.bytes += packet.to_bytes().unwrap().len();
+        self.last = Some(packet.clone());
         let path = packet.get_option(CoapOption::UriPath).unwrap();
         let path: Vec<_> = path
             .iter()
@@ -1177,6 +1207,54 @@ fn a_server_is_told_of_its_own_alert() {
     (world.endpoint).alert_received(peer, 40, &mut world.objects, world.now);
     world.settle();
     assert_eq!(world.notifications([1]), [1]);
+}
+
+/// Such as a warning, which says 115 as well as any.
+#[test]
+fn an_alert_that_ended_nothing_is_noted_and_never_leads_to_a_bootstrap() {
+    let courses = [None, Some(UNKNOWN)].map(|noted| {
+        let mut world = World::new().server(1, HangUp, any).start();
+        for _ in 0..3 * DAY {
+            if let Some(alert) = noted {
+                let peer = world.endpoint.servers[0].peer;
+                (world.endpoint).alert_noted(peer, alert, &mut world.objects, world.now);
+                world.settle();
+                assert_eq!(world.objects.1.accounts[&1].tls_alert, Some(alert));
+            }
+            world.run(1);
+        }
+        world.log()
+    });
+    assert_eq!(courses[0], courses[1]);
+}
+
+#[test]
+fn a_server_that_observes_the_alerts_is_told_as_often_as_it_asked_and_of_the_last() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.objects.1.accounts.get_mut(&1).unwrap().tls_alert = Some(0);
+    let peer = world.peer(1);
+    let mut write = world.request(RequestType::Put, "/1/1/11");
+    write.add_option(CoapOption::UriQuery, b"pmin=10".to_vec());
+    world.receive(peer, &write);
+    world.settle();
+    world.observe(1, "/1/1/11");
+    world.notifications([1]);
+    // One hundred each second, for half a minute, and never the same twice in a row.
+    for number in 0..3000 {
+        let alert = if number % 2 == 0 { 90 } else { 100 };
+        (world.endpoint).alert_noted(peer, alert, &mut world.objects, world.now);
+        world.settle();
+        world.now += Duration::from_millis(10);
+        world.endpoint.handle_timeout(&mut world.objects, world.now);
+        world.settle();
+    }
+    (world.endpoint).alert_noted(peer, 48, &mut world.objects, world.now);
+    world.settle();
+    world.run(1);
+    let last = world.answered.last().unwrap().1.clone();
+    let [told] = world.notifications([1]);
+    assert!((3..=4).contains(&told), "{told}");
+    assert_eq!(last.payload, b"48");
 }
 
 #[test]
@@ -2776,6 +2854,25 @@ fn a_device_without_a_mandatory_object_does_not_start() {
     assert!(!endpoint.is_active());
 }
 
+/// LwM2M Core 1.1.1, section 8.
+#[test]
+fn a_device_that_can_give_no_rights_has_one_server() {
+    for (servers, can_start) in [(1, true), (2, false)] {
+        let mut world = World::new();
+        for id in 1..=servers {
+            world = world.server(id, Accept, any);
+        }
+        let objects = &mut world.objects;
+        let mut objects = (&mut objects.0, &mut objects.1, &mut objects.2);
+        let started = world.endpoint.start(&mut objects, world.now);
+        let refused = Err(StartError::NeedsAccessControl);
+        assert_eq!(started, if can_start { Ok(()) } else { refused });
+        assert_eq!(world.endpoint.is_active(), can_start);
+    }
+    let why = StartError::NeedsAccessControl.to_string();
+    assert!(why.contains("Access Control"), "{why}");
+}
+
 #[test]
 fn a_device_without_a_bootstrap_server_tries_its_servers_again() {
     let mut world = World::new().without_bootstrap_server();
@@ -3168,6 +3265,7 @@ fn two_uris_are_of_one_server_when_the_scheme_the_host_and_the_port_are_the_same
         ("coaps://a", "coaps://a:", true),
         ("coap://a", "coap://a:5683", true),
         ("coaps://[::1]", "coaps://[::1]:5684", true),
+        ("coaps://a", "coaps://%61/b?c", true),
         ("coaps://a", "coaps://a:5683", false),
         ("coaps://a", "coaps://b", false),
         ("coaps://a:5683", "coap://a", false),
@@ -3389,50 +3487,109 @@ fn accounts_of_the_same_server_have_one_request_outstanding_together() {
 #[test]
 fn a_server_that_acknowledges_and_does_not_respond_gets_a_byte_a_second_of_all_accounts() {
     // RFC 7252, section 4.7. The device registers and bootstraps again and again, each time over a new
-    // connection.
+    // connection. Over DTLS that is another session with the same server.
     let hours = 5;
-    let mut world = World::new();
-    for id in 1..=3 {
-        world = world.server(id, Acknowledge, |it| {
-            it.retry_count = Some(1000);
-            it.retry_timer = Some(1);
-            it.sequence_delay = Some(1);
-        });
+    for uri in [uri(1), uri(1).replace("coap:", "coaps:")] {
+        let mut world = World::new();
+        for id in 1..=3 {
+            world = world.server(id, Acknowledge, |it| {
+                it.retry_count = Some(1000);
+                it.retry_timer = Some(1);
+                it.sequence_delay = Some(1);
+            });
+        }
+        for account in world.objects.0.accounts.values_mut() {
+            account.uri = uri.clone();
+        }
+        world.answers.insert(0, Acknowledge);
+        // So that a Register is large.
+        world.objects.4.values = (0..80).map(|id| (id, 0)).collect();
+        let mut world = world.start();
+        world.run(hours * 60);
+        let seconds = usize::try_from(hours * 3600).unwrap();
+        assert!(world.bytes > seconds / 10, "{uri}: {}", world.bytes);
+        assert!(world.bytes < seconds + 247 + 1000, "{uri}: {}", world.bytes);
     }
-    for account in world.objects.0.accounts.values_mut() {
-        account.uri = uri(1);
+}
+
+#[test]
+fn a_device_that_starts_again_knows_of_a_server_that_does_not_respond() {
+    // Over DTLS the last request does not count as outstanding in the new session (RFC 7252, section
+    // 9.1.1), but the server is still the one that was asked and did not respond (section 4.7).
+    for uri in [uri(1), uri(1).replace("coap:", "coaps:")] {
+        let mut world = World::new()
+            .without_bootstrap_server()
+            .server(1, Acknowledge, any);
+        world.objects.0.accounts.get_mut(&1).unwrap().uri = uri.clone();
+        world.objects.4.values = (0..80).map(|id| (id, 0)).collect();
+        let mut world = world.start();
+        assert_eq!(world.log(), ["0 register 1"]);
+        (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+        world.settle();
+        world.run(5);
+        assert_eq!(world.log(), [""; 0], "{uri}");
+        world.run(60);
+        assert!(!world.log().is_empty(), "{uri}");
     }
-    world.answers.insert(0, Acknowledge);
-    // So that a Register is large.
-    world.objects.4.values = (0..80).map(|id| (id, 0)).collect();
-    let mut world = world.start();
-    world.run(hours * 60);
-    let seconds = usize::try_from(hours * 3600).unwrap();
-    assert!(world.bytes > seconds / 10, "{}", world.bytes);
-    assert!(world.bytes < seconds + 247 + 1000, "{}", world.bytes);
 }
 
 #[test]
 fn a_response_to_one_account_of_a_server_is_one_for_all() {
-    let mut world = World::new()
-        .server(1, Acknowledge, any)
-        .server(2, Acknowledge, any);
-    let accounts = &mut world.objects.0.accounts;
-    accounts.get_mut(&2).unwrap().uri = uri(1);
-    world.objects.4.values = (0..80).map(|id| (id, 0)).collect();
-    let mut world = world.start();
-    // Each has a second for each of some 1000 bytes to wait, but for 247 that go at once.
-    assert_eq!(world.log(), ["0 register 1"]);
-    world.run(1);
-    assert_eq!(world.log(), [""; 0]);
-    let peer = world.peer(1);
-    let mut answer = Packet::new();
-    answer.header.set_type(MessageType::NonConfirmable);
-    answer.header.code = MessageClass::Response(ResponseType::Changed);
-    answer.set_token(vec![1]);
-    world.receive(peer, &answer);
-    world.settle();
-    assert_eq!(world.log(), ["60 register 2"]);
+    for uri in [uri(1), uri(1).replace("coap:", "coaps:")] {
+        let mut world = World::new()
+            .server(1, Acknowledge, any)
+            .server(2, Acknowledge, any);
+        for id in [1, 2] {
+            let account = world.objects.0.accounts.get_mut(&id).unwrap();
+            account.uri = uri.clone();
+        }
+        world.objects.4.values = (0..80).map(|id| (id, 0)).collect();
+        let mut world = world.start();
+        // Each has a second for each of some 1000 bytes to wait, but for 247 that go at once.
+        assert_eq!(world.log(), ["0 register 1"], "{uri}");
+        world.run(1);
+        assert_eq!(world.log(), [""; 0]);
+        let peer = world.peer(1);
+        let mut answer = Packet::new();
+        answer.header.set_type(MessageType::NonConfirmable);
+        answer.header.code = MessageClass::Response(ResponseType::Changed);
+        answer.set_token(vec![1]);
+        world.receive(peer, &answer);
+        world.settle();
+        assert_eq!(world.log(), ["60 register 2"], "{uri}");
+    }
+}
+
+#[test]
+fn a_refusal_that_ends_a_bootstrap_says_that_the_server_responds() {
+    // RFC 7252, section 4.7. Nothing else remembers it, as the bootstrap is gone at once.
+    for responds in [false, true] {
+        let mut world = World::new();
+        // So that a Bootstrap-Request is large.
+        let parameters = Register::new("d".repeat(250), 300);
+        let mut config = Config::default();
+        // One that fails is over.
+        config.bootstrap.retry.count = 1;
+        world.endpoint = Endpoint::new(parameters, config, count as _).unwrap();
+        world.answers.insert(0, Acknowledge);
+        let mut world = world.start();
+        assert_eq!(world.log(), ["0 bootstrap"]);
+        if responds {
+            let peer = *world.connected.keys().next().unwrap();
+            let mut refusal = Packet::new();
+            refusal.header.set_type(MessageType::NonConfirmable);
+            refusal.header.code = MessageClass::Response(ResponseType::BadRequest);
+            refusal.set_token(world.last.as_ref().unwrap().get_token().to_vec());
+            world.receive(peer, &refusal);
+        }
+        (world.endpoint)
+            .bootstrap(&mut world.objects, world.now)
+            .unwrap();
+        world.settle();
+        // Only a server that does not respond makes the next request wait.
+        let expected: &[&str] = if responds { &["0 bootstrap"] } else { &[] };
+        assert_eq!(world.log(), expected);
+    }
 }
 
 #[test]
@@ -4302,6 +4459,262 @@ fn the_bootstrap_server_can_start_only_when_the_application_lets_it() {
     assert!(!world.log().iter().any(|what| what.contains("connect")));
 }
 
+/// One that lets the bootstrap server start, over DTLS.
+fn listening_over_dtls() -> World {
+    let mut world = World::listening().server(1, Accept, any);
+    let account = world.objects.0.accounts.get_mut(&0).unwrap();
+    account.uri = "COAPS://server-0.example.com".to_string();
+    world
+}
+
+#[test]
+fn over_dtls_each_bootstrap_has_a_connection_of_its_own() {
+    let mut world = listening_over_dtls().start();
+    assert_eq!(world.log(), ["0 register 1", "0 connect"]);
+    world.configure(&[(1, &[])]);
+    for _ in 0..3 {
+        let peer = world.bootstrap_peer().unwrap();
+        let done_at = world.now.as_secs();
+        world.configure_now();
+        // Its last answer may have to be sent again.
+        assert_eq!(world.bootstrap_peer(), Some(peer));
+        world.run(0);
+        assert_eq!(world.log(), [format!("{done_at} register 1")]);
+        world.run(1);
+        assert_eq!(world.log(), [format!("{} connect", done_at + 6)]);
+        assert!(world.endpoint.is_listening(world.bootstrap_peer().unwrap()));
+        world.run(24 * 60);
+        assert!(world.log().is_empty());
+    }
+
+    // One that the device asks for does not go over the one that waits.
+    let waits = world.bootstrap_peer().unwrap();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert!(!world.connected.contains_key(&waits));
+    assert!(
+        world
+            .log()
+            .contains(&format!("{} bootstrap", world.now.as_secs()))
+    );
+}
+
+#[test]
+fn over_dtls_a_bootstrap_that_fails_leaves_its_connection_to_no_other() {
+    // One that the server has started, and does not finish.
+    let mut world = listening_over_dtls().start();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    world.run(30);
+    let log = world.log();
+    assert!(
+        matches!(&log[..], [what] if what.ends_with("connect")),
+        "{log:?}"
+    );
+    world.configure(&[(2, &[])]);
+    world.configure_now();
+    assert!(world.is_registered(2));
+
+    // The same while the device waits to ask by itself, which then has a new one.
+    let mut world = World::listening();
+    let account = world.objects.0.accounts.get_mut(&0).unwrap();
+    account.uri = "coaps://server-0.example.com".to_string();
+    account.hold_off = Some(3600);
+    let mut world = world.start();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    world.configure(&[(1, &[])]);
+    world.run(61);
+    let log = world.log();
+    assert!(
+        matches!(&log[..], [connect, asks, _, ..]
+            if connect.ends_with("connect") && asks == "3600 bootstrap"),
+        "{log:?}"
+    );
+    assert!(world.is_registered(1));
+}
+
+#[test]
+fn over_dtls_a_start_that_is_refused_leaves_its_connection_to_no_other() {
+    let mut world = listening_over_dtls();
+    world.endpoint.parameters.queue_mode = true;
+    let mut world = world.start();
+    world.log();
+    world.run(10);
+    assert!(world.endpoint.may_sleep().is_some());
+    let peer = world.bootstrap_peer().unwrap();
+    // There is no such object.
+    let nothing = Node::new(Path::Resource(4242, 0, 0), 1.into());
+    world.ask(peer, RequestType::Put, "/4242/0", &[nothing]);
+    assert_eq!(world.answer(peer), ResponseType::BadRequest);
+    assert!(world.bootstrap_events().is_empty());
+    // The answer may have to be sent again.
+    assert_eq!(world.endpoint.may_sleep(), None);
+    world.run(1);
+    assert!(world.endpoint.may_sleep().is_some());
+    assert_eq!(world.log(), ["606 connect"]);
+    // Only once.
+    world.run(24 * 60);
+    assert!(world.log().is_empty());
+
+    // A server that corrects itself in time goes on, and the connection is not closed under it.
+    world.receive(peer, &Packet::new());
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    world.now += Duration::from_secs(5);
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.bootstrap_peer(), Some(peer));
+    world.configure(&[(1, &[])]);
+    let now = world.now.as_secs();
+    world.configure_now();
+    assert_eq!(world.log(), [format!("{now} register 1")]);
+}
+
+/// How often the device connects to a bootstrap server in the first hour and in the first day, when that
+/// `acts` each second.
+fn connections(world: &mut World, mut acts: impl FnMut(&mut World)) -> [usize; 2] {
+    world.log();
+    let start = world.now.as_secs();
+    for second in 1..=24 * 3600 {
+        acts(world);
+        let now = Duration::from_secs(start + second);
+        while let Some(at) = world.endpoint.poll_timeout().filter(|at| *at <= now) {
+            world.now = at;
+            (world.endpoint).handle_timeout(&mut world.objects, at);
+            world.settle();
+        }
+        world.now = now;
+    }
+    let connects = mem::take(&mut world.log).into_iter();
+    let connects = connects.filter(|(_, what)| what == "connect");
+    let at: Vec<_> = connects.map(|(at, _)| at - start).collect();
+    [at.iter().filter(|at| **at <= 3600).count(), at.len()]
+}
+
+/// A bootstrap has the next connection come soon again.
+fn is_soon_again(world: &mut World) {
+    while world.bootstrap_peer().is_none() {
+        world.run(1);
+        assert!(world.now < Duration::from_secs(48 * 3600));
+    }
+    world.configure(&[(1, &[])]);
+    world.configure_now();
+    world.log();
+    let done_at = world.now.as_secs();
+    world.run(1);
+    assert_eq!(world.log(), [format!("{} connect", done_at + 6)]);
+}
+
+#[test]
+fn over_dtls_a_server_whose_starts_are_all_refused_does_not_cause_many_handshakes() {
+    for ends_session in [true, false] {
+        let mut world = listening_over_dtls().start();
+        let mut refused_in = 0;
+        let [hour, day] = connections(&mut world, |world| {
+            let connects = world.log.iter().filter(|(_, what)| what == "connect");
+            let number = connects.count() + 1;
+            let Some(peer) = world.bootstrap_peer().filter(|_| refused_in < number) else {
+                return;
+            };
+            refused_in = number;
+            // There is no such object.
+            let nothing = Node::new(Path::Resource(4242, 0, 0), 1.into());
+            world.ask(peer, RequestType::Put, "/4242/0", &[nothing]);
+            world.settle();
+            if ends_session {
+                world.connected.remove(&peer);
+                (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+                world.settle();
+            }
+        });
+        assert!((5..=13).contains(&hour), "{hour}");
+        assert!((20..=40).contains(&day), "{day}");
+        is_soon_again(&mut world);
+    }
+}
+
+#[test]
+fn over_dtls_a_server_that_only_pings_does_not_cause_many_handshakes() {
+    let mut world = listening_over_dtls().start();
+    let [hour, day] = connections(&mut world, |world| {
+        if !world.now.as_secs().is_multiple_of(60) {
+            return;
+        }
+        if let Some(peer) = world.bootstrap_peer() {
+            let mut ping = Packet::new();
+            ping.header.set_type(MessageType::Confirmable);
+            ping.header.code = MessageClass::Empty;
+            ping.header.message_id = world.request(RequestType::Get, "").header.message_id;
+            world.receive(peer, &ping);
+            world.settle();
+        }
+    });
+    assert!((5..=13).contains(&hour), "{hour}");
+    assert!((20..=40).contains(&day), "{day}");
+    is_soon_again(&mut world);
+}
+
+#[test]
+fn over_dtls_there_is_a_connection_only_while_the_bootstrap_server_may_start() {
+    let mut world = listening_over_dtls().start();
+    world.log();
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        world.bootstrap_events();
+        begin(&mut world);
+        // It does not finish, and is over after 247 seconds.
+        world.run(4);
+        let mut until = |is_there| {
+            let minutes = (0..60).find(|_| {
+                let is_so = world.bootstrap_peer().is_some() == is_there;
+                if !is_so {
+                    world.run(1);
+                }
+                is_so
+            });
+            minutes.expect("the connection should have been closed, or made again")
+        };
+        until(false);
+        waits.push(until(true));
+    }
+    // As long as the bootstrap has lasted, less the minute that this is seen late. The start that
+    // comes at once is not refused.
+    assert_eq!(waits, [4, 4, 4, 8]);
+    world.bootstrap_events();
+    begin(&mut world);
+}
+
+#[test]
+fn over_dtls_a_new_connection_soon_after_a_bootstrap_stays() {
+    let mut world = listening_over_dtls().start();
+    world.configure(&[(1, &[])]);
+    world.configure_now();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    // The bootstrap server makes it, or it is made again because the one before has ended.
+    world.connects(peer, None);
+    (world.endpoint).connected(peer, &mut world.objects, world.now);
+    world.settle();
+    world.run(24 * 60);
+    assert!(world.log().is_empty());
+
+    world.configure_now();
+    world.log();
+    let ended_at = world.now.as_secs();
+    world.connected.remove(&peer);
+    (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+    world.settle();
+    world.run(24 * 60);
+    assert_eq!(world.log(), [format!("{} connect", ended_at + 1)]);
+}
+
 #[test]
 fn a_bootstrap_that_the_device_begins_has_a_connection_of_its_own() {
     // The device has one to its bootstrap server already, so that this can start a bootstrap.
@@ -4358,6 +4771,57 @@ fn the_bootstrap_server_can_be_first_during_the_hold_off_time() {
     world.run(60);
     assert_eq!(world.log(), ["0 register 1"]);
     assert!(world.is_registered(1));
+}
+
+#[test]
+fn the_bootstrap_server_is_only_awaited_while_it_may_start() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.settle();
+    assert_eq!(world.endpoint.listening(), None);
+
+    let mut world = World::listening().server(1, Accept, any).start();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    assert_eq!(world.endpoint.listening(), Some(peer));
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    // Another connection would end what is under way.
+    assert_eq!(world.endpoint.listening(), None);
+}
+
+#[test]
+fn a_bootstrap_server_that_has_replaced_itself_cannot_start_again() {
+    for is_replaced in [false, true] {
+        let mut world = World::listening().server(1, Accept, any).start();
+        world.configure(&[(1, &[])]);
+        if is_replaced {
+            let of = |resource, value| Node::new(Path::Resource(0, 0, resource), value);
+            let account = vec![
+                of(0, "coap://192.0.2.9".into()),
+                of(1, true.into()),
+                of(2, 3.into()),
+                of(3, Value::Opaque(Vec::new())),
+                of(4, Value::Opaque(Vec::new())),
+                of(5, Value::Opaque(Vec::new())),
+            ];
+            let write = (RequestType::Put, "/0/0".into(), account);
+            world.configuration.push(write);
+        }
+        let peer = world.bootstrap_peer().unwrap();
+        world.configure_now();
+        let said = world.bootstrap_events();
+        assert!(
+            matches!(said[..], [_, bootstrap::Event::Finished { .. }]),
+            "{said:?}"
+        );
+        // The device still listens there, to send its last answer again.
+        world.ask(peer, RequestType::Delete, "/1", &[]);
+        let code = match is_replaced {
+            true => ResponseType::Unauthorized,
+            false => ResponseType::Deleted,
+        };
+        assert_eq!(world.answer(peer), code);
+    }
 }
 
 #[test]

@@ -1,13 +1,13 @@
 use std::{fmt, future::Future, io, mem, pin::Pin, sync::Arc, time::Duration};
 
 use lwm2m_client::{
-    Answer, Config, Error, Event, Failure, Objects, RegistrationError, SendValuesError, Ticket,
-    endpoint::StartError,
+    AccountState, Answer, Config, Error, Event, Failure, Objects, RegistrationError,
+    SendValuesError, Ticket, bootstrap::Changes, endpoint::StartError,
 };
 use lwm2m_core::{
     data::{DataFormat, Node},
     path::Path,
-    registration::{Register, Update},
+    registration::{ProtocolVersion, Register, Update},
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
@@ -15,7 +15,7 @@ use tokio::{
 };
 
 use crate::{
-    Alert, Closed, Connection, Connector,
+    Alert, Closed, Connection, Connector, Received,
     runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom, ask, tell},
     transport::NEW_ADDRESS,
 };
@@ -65,6 +65,9 @@ pub enum ClientError {
     /// The object with this ID is not there: the Server object (1) or the Device object (3), which a
     /// device has to have ([`Endpoint`](crate::Endpoint)).
     NoObject(u16),
+    /// The device has accounts of several servers, and no Access Control object (2): see
+    /// [`NeedsAccessControl`](lwm2m_client::endpoint::StartError::NeedsAccessControl).
+    NeedsAccessControl,
     /// The values were not sent.
     Values(SendValuesError),
     /// The server is not known to have taken the values. It has not with [`Failure::Refused`], and
@@ -81,6 +84,7 @@ impl fmt::Display for ClientError {
             Self::CalledOff => f.write_str("the client registers again"),
             Self::NoAccount => f.write_str("the device has no account for that"),
             Self::NoObject(id) => StartError::NoObject(*id).fmt(f),
+            Self::NeedsAccessControl => StartError::NeedsAccessControl.fmt(f),
             Self::Values(error) => write!(f, "the values cannot be sent: {error}"),
             Self::Send(failure) => write!(f, "sending the values failed: {failure:?}"),
         }
@@ -99,6 +103,7 @@ impl From<StartError> for ClientError {
     fn from(error: StartError) -> Self {
         match error {
             StartError::NoObject(id) => Self::NoObject(id),
+            StartError::NeedsAccessControl => Self::NeedsAccessControl,
             _ => Self::NoAccount,
         }
     }
@@ -254,9 +259,15 @@ impl<O: Objects> Client<O> {
         mut objects: O,
         config: Config,
     ) -> Result<(Self, ClientDriver<C, O>), RegistrationError> {
+        let version = parameters.version;
         let mut machine = Machine::new(parameters, &mut objects, config, OsRandom)?;
-        if let Some(host) = connector.server_host() {
+        if let Some(uri) = connector.server_uri() {
+            machine.set_server_uri(uri);
+        } else if let Some(host) = connector.server_host() {
             machine.set_server_host(host);
+        }
+        if connector.is_secure() {
+            machine.set_secure(true);
         }
         let clock = Clock::new();
         let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
@@ -270,6 +281,7 @@ impl<O: Objects> Client<O> {
             client: machine,
             objects,
             connector: Arc::new(connector),
+            version,
             link: Link::Down,
             has_moved: false,
             disabled: false,
@@ -359,6 +371,30 @@ impl<O: Objects> Client<O> {
             client.values_changed(path, objects, now);
         };
         tell(&self.commands, Command::Do(Box::new(changed))).await
+    }
+
+    /// Says that a [`Bootstrap`](crate::Bootstrap) has changed the objects, and gives whether this
+    /// client can go on ([`lwm2m_client::Client::bootstrapped`]). An [`Endpoint`](crate::Endpoint)
+    /// does all of this by itself.
+    ///
+    /// The driver has the objects, so bootstrap a copy of them, and give those of the client the same
+    /// changes with [`with_objects`](Self::with_objects) and [`Changes::apply`] before this. They have
+    /// to have the Security object.
+    ///
+    /// With [`AccountState::Renewed`] the connection has to be made again with other credentials, and
+    /// the [`AccountConnector`](crate::AccountConnector) of this client has the old ones. So drop all
+    /// handles. The driver then closes the connection and [gives the objects back](ClientDriver::run),
+    /// for a new client with a connector for the account that is there now, which you tell to
+    /// [`register`](Self::register). With a connector of your own
+    /// that looks the account up each time, [`reconnect`](Self::reconnect) is enough: the client then
+    /// registers also when it had given up, and tries again when that connection cannot be made.
+    pub async fn bootstrapped(&self, changes: Changes) -> Result<AccountState, Closed> {
+        ask(&self.commands, |reply| {
+            Command::Do(Box::new(move |client, objects, now| {
+                let _ = reply.send(client.bootstrapped(&changes, objects, now));
+            }))
+        })
+        .await
     }
 
     /// Sends values that the server did not ask for, and waits until it has taken them
@@ -513,6 +549,8 @@ pub(crate) enum Incoming<C> {
     Connected(C),
     /// The length of a datagram.
     Datagram(usize),
+    /// One that has not ended the connection.
+    Alert(Alert),
     Failed(io::Error),
 }
 
@@ -522,10 +560,19 @@ impl<C: Connection> Link<C> {
         matches!(self, Self::Up(_)) && error.kind() == NEW_ADDRESS
     }
 
+    /// Whether the connection there is should be replaced.
+    pub fn is_worn(&self) -> bool {
+        matches!(self, Self::Up(connection) if connection.is_worn())
+    }
+
     /// Starts to make a new one, in place of what there is.
-    pub fn connect<T: Connector<Connection = C>>(&mut self, connector: &Arc<T>) {
+    pub fn connect<T: Connector<Connection = C>>(
+        &mut self,
+        connector: &Arc<T>,
+        version: ProtocolVersion,
+    ) {
         let connector = Arc::clone(connector);
-        *self = Self::Connecting(Box::pin(async move { connector.connect().await }));
+        *self = Self::Connecting(Box::pin(async move { connector.connect(version).await }));
     }
 
     pub async fn next(&mut self, buffer: &mut [u8]) -> Incoming<C> {
@@ -534,9 +581,11 @@ impl<C: Connection> Link<C> {
             Self::Connecting(connecting) => {
                 (connecting.await).map_or_else(Incoming::Failed, Incoming::Connected)
             }
-            Self::Up(connection) => {
-                (connection.receive(buffer).await).map_or_else(Incoming::Failed, Incoming::Datagram)
-            }
+            Self::Up(connection) => match connection.receive_or_alert(buffer).await {
+                Ok(Received::Datagram(length)) => Incoming::Datagram(length),
+                Ok(Received::Alert(alert)) => Incoming::Alert(alert),
+                Err(error) => Incoming::Failed(error),
+            },
         }
     }
 }
@@ -547,6 +596,7 @@ pub struct ClientDriver<C: Connector, O> {
     client: Machine,
     objects: O,
     connector: Arc<C>,
+    version: ProtocolVersion,
     link: Link<C::Connection>,
     /// Whether the device has another address since it last sent something, so that no answer comes to
     /// that.
@@ -592,7 +642,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                     }
                     // Once there is a connection, the client sends what matters again. Until then
                     // it sends less and less often, which spaces out the attempts to connect.
-                    Link::Down => self.link.connect(&self.connector),
+                    Link::Down => self.link.connect(&self.connector, self.version),
                     Link::Connecting(_) => {}
                 }
                 self.client.not_sent(&datagram);
@@ -600,13 +650,19 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
             if mem::take(&mut self.disabled) {
                 self.leave();
             }
+            if self.link.is_worn() && self.client.is_quiet() {
+                // It registers once it has the new session (LwM2M Transport 1.1, section 6.4.3).
+                self.link.connect(&self.connector, self.version);
+            }
 
             let may_sleep_at = self.let_sleep();
+            let forget_at = self.connector.forget_old().map(|at| self.clock.time(at));
             let timeout = self
                 .client
                 .poll_timeout()
                 .into_iter()
                 .chain(may_sleep_at)
+                .chain(forget_at)
                 .min();
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -633,11 +689,14 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                             let datagram = buffer.get(..length).unwrap_or_default();
                             self.client.receive(datagram, &mut self.objects, now);
                         }
+                        Incoming::Alert(Alert(alert)) => {
+                            self.client.alert_received(alert, &mut self.objects, now);
+                        }
                         Incoming::Failed(error) => {
                             let ended = matches!(self.link, Link::Up(_));
                             let has_moved = self.link.has_moved(&error);
                             self.link = Link::Down;
-                            if let Some(Alert(alert)) = Alert::of(&error) {
+                            if let Some(Alert(alert)) = Alert::last_before(&error) {
                                 self.client.alert_received(alert, &mut self.objects, now);
                             }
                             let event = ClientEvent::Disconnected(Arc::new(error));
@@ -647,7 +706,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                             // its retransmissions try again, until they end.
                             if has_moved {
                                 self.has_moved = true;
-                                self.link.connect(&self.connector);
+                                self.link.connect(&self.connector, self.version);
                             } else if ended || self.client.is_registered() {
                                 self.client.disconnected(now);
                             }
@@ -769,7 +828,12 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
             Command::Reconnect => {
                 // The application says so.
                 self.has_moved = true;
-                self.link.connect(&self.connector);
+                self.link.connect(&self.connector, self.version);
+                if self.client.starts_over() {
+                    // It registers now, and does not wait for a request of the last connection. Its
+                    // attempts go on when this connection cannot be made.
+                    self.client.reconnected(now);
+                }
             }
         }
     }

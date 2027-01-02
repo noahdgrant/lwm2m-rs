@@ -18,12 +18,15 @@ all-features = true
 # For the feature `firmware-update` of lwm2m-client, and nobody else: requests handed over block by
 # block.
 pieces = []
+# The identifiers of raw public keys.
+raw-public-keys = ["dep:sha2"]
 
 [dependencies]
 base64.workspace = true
 coap-lite.workspace = true
 serde_core.workspace = true
 serde_json.workspace = true
+sha2 = { version = "0.11", default-features = false, optional = true }
 
 [lints]
 workspace = true

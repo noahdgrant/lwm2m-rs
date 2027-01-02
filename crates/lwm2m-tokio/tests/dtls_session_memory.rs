@@ -6,6 +6,7 @@ mod attack;
 use std::{sync::Arc, time::Duration};
 
 use attack::{Probe, connected, connector, memory, record};
+use lwm2m_core::registration::ProtocolVersion;
 use lwm2m_tokio::{
     Connection, Connector, DtlsConnection, DtlsServer, PreSharedKey, ServerTransport,
 };
@@ -13,8 +14,9 @@ use tokio::{net::UdpSocket, time::timeout};
 
 const SESSIONS: usize = 50;
 
-/// What `DtlsConfig` says of one session.
-const MOST: usize = 100_000;
+/// It was 2 kB more for each session when this was written. `DtlsConfig` says 30 with the session
+/// itself.
+const MOST: usize = 20_000;
 
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const APPLICATION_DATA: u8 = 23;
@@ -42,17 +44,17 @@ async fn relay(client: UdpSocket, server: Arc<UdpSocket>) {
 async fn attack(forged: &UdpSocket, probe: &Probe) {
     let mut number = 0;
     for size in [2030, 2035, 18_418, 18_419] {
-        for count in 1..=8 {
-            number += 10;
+        for count in (1..=8).chain([100]) {
+            number += 200;
             let small = (0..count).map(|n| record(CHANGE_CIPHER_SPEC, 0, number + n, &[1]));
             let small = small.collect::<Vec<_>>().concat();
             // Behind one that seems to be encrypted.
             let hidden = [record(APPLICATION_DATA, 1, number, &[0; 40]), small.clone()].concat();
             forged.send(&small).await.unwrap();
-            let plain = record(CHANGE_CIPHER_SPEC, 0, number + 9, &vec![1; size]);
+            let plain = record(CHANGE_CIPHER_SPEC, 0, number + 199, &vec![1; size]);
             forged.send(&plain).await.unwrap();
             forged.send(&hidden).await.unwrap();
-            let encrypted = record(APPLICATION_DATA, 1, number + 9, &vec![0; size]);
+            let encrypted = record(APPLICATION_DATA, 1, number + 199, &vec![0; size]);
             forged.send(&encrypted).await.unwrap();
             probe.wait().await;
         }
@@ -79,7 +81,7 @@ async fn forged_datagrams_make_sessions_take_little_memory() {
             server.send(&from, &buffer[..length]).await.unwrap();
         }
     });
-    let probe = Probe::new(address).await;
+    let probe = Probe::new(address, |silent| connector(silent, "device")).await;
 
     let mut sessions = Vec::new();
     for n in 0..SESSIONS {
@@ -87,7 +89,10 @@ async fn forged_datagrams_make_sessions_take_little_memory() {
         let connector = connector(near.local_addr().unwrap(), &format!("device-{n}"));
         let forged = Arc::new(connected(address).await);
         tokio::spawn(relay(near, Arc::clone(&forged)));
-        sessions.push((connector.connect().await.unwrap(), forged));
+        sessions.push((
+            connector.connect(ProtocolVersion::V1_1).await.unwrap(),
+            forged,
+        ));
     }
 
     let before = memory();
@@ -99,5 +104,6 @@ async fn forged_datagrams_make_sessions_take_little_memory() {
         echo(connection).await;
     }
     let grown = memory().saturating_sub(before);
+    println!("{} bytes for each of {SESSIONS} sessions", grown / SESSIONS);
     assert!(grown < SESSIONS * MOST, "{grown} bytes");
 }

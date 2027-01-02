@@ -113,7 +113,12 @@ fn run(case: &mut Case) {
     }
     let rng = &mut case.rng;
     let mut params = [params(rng), params(rng)];
-    let quality = rng.pick(&[Quality::Poor, Quality::Hostile, Quality::Hostile]);
+    let quality = rng.pick(&[
+        Quality::Good,
+        Quality::Poor,
+        Quality::Hostile,
+        Quality::Hostile,
+    ]);
     let remembers = rng.percent(30);
     if remembers {
         // More than there are messages, so that each that is repeated is known.

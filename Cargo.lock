@@ -21,6 +21,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures",
+ "zeroize",
 ]
 
 [[package]]
@@ -35,6 +36,7 @@ dependencies = [
  "ctr",
  "ctutils",
  "ghash",
+ "zeroize",
 ]
 
 [[package]]
@@ -143,6 +145,7 @@ dependencies = [
  "cipher",
  "cpufeatures",
  "rand_core",
+ "zeroize",
 ]
 
 [[package]]
@@ -155,6 +158,7 @@ dependencies = [
  "chacha20",
  "cipher",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -333,12 +337,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deranged"
-version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -361,10 +359,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "dimpl"
-version = "0.10.0"
+name = "document-features"
+version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1027ee936bc3cef3c853e7f3301b9bde90cfa243786758866d2271fbb647c8c"
+checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
+dependencies = [
+ "litrs",
+]
+
+[[package]]
+name = "dtls-rs"
+version = "0.1.0"
+source = "git+https://github.com/noahdgrant/dtls-rs?rev=d75eb3a1961df8d76ab6ad915a696629409f5d44#d75eb3a1961df8d76ab6ad915a696629409f5d44"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -374,34 +380,22 @@ dependencies = [
  "chacha20poly1305",
  "der",
  "ecdsa",
- "hkdf",
  "hmac",
  "log",
  "ml-kem",
  "nom",
- "once_cell",
  "p256",
  "p384",
  "pkcs8",
+ "portable-atomic-util",
  "rand",
  "sec1",
  "sha2",
- "signature 3.0.0",
  "spki",
  "subtle",
- "time",
  "x25519-dalek",
  "x509-cert",
  "zeroize",
-]
-
-[[package]]
-name = "document-features"
-version = "0.2.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
-dependencies = [
- "litrs",
 ]
 
 [[package]]
@@ -433,7 +427,6 @@ dependencies = [
  "group",
  "hkdf",
  "hybrid-array",
- "pem-rfc7468",
  "pkcs8",
  "rand_core",
  "sec1",
@@ -752,6 +745,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
  "polyval",
+ "zeroize",
 ]
 
 [[package]]
@@ -905,13 +899,17 @@ dependencies = [
  "coap-lite",
  "serde_core",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
 name = "lwm2m-embassy"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "ccm",
  "critical-section",
+ "dtls-rs",
  "embassy-boot",
  "embassy-futures",
  "embassy-net",
@@ -919,9 +917,13 @@ dependencies = [
  "embassy-sync 0.7.2",
  "embassy-time",
  "embedded-storage-async",
+ "hmac",
  "lwm2m-client",
  "lwm2m-core",
  "lwm2m-server",
+ "p256",
+ "peak_alloc",
+ "sha2",
 ]
 
 [[package]]
@@ -932,17 +934,27 @@ dependencies = [
  "lwm2m-core",
  "lwm2m-server",
  "peak_alloc",
+ "rustls-pki-types",
+ "rustls-webpki",
 ]
 
 [[package]]
 name = "lwm2m-interop"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "critical-section",
+ "embassy-net",
+ "embassy-net-driver-channel",
+ "embassy-time",
  "lwm2m-client",
  "lwm2m-core",
+ "lwm2m-embassy",
  "lwm2m-server",
  "lwm2m-tokio",
  "nix",
+ "p256",
+ "p384",
  "serde_json",
  "tokio",
 ]
@@ -960,13 +972,20 @@ dependencies = [
 name = "lwm2m-tokio"
 version = "0.1.0"
 dependencies = [
- "dimpl",
+ "dtls-rs",
  "getrandom",
  "lwm2m-client",
  "lwm2m-core",
  "lwm2m-server",
  "nix",
+ "p256",
+ "p384",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "sha2",
  "tokio",
+ "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -1012,7 +1031,6 @@ dependencies = [
  "keccak",
  "kem",
  "module-lattice",
- "pkcs8",
  "rand_core",
  "sha3",
  "shake",
@@ -1067,12 +1085,6 @@ checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
 dependencies = [
  "memchr",
 ]
-
-[[package]]
-name = "num-conv"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "num-traits"
@@ -1166,13 +1178,23 @@ dependencies = [
  "cpubits",
  "cpufeatures",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
-name = "powerfmt"
-version = "0.2.1"
+name = "portable-atomic"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "primefield"
@@ -1259,6 +1281,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.17"
+source = "git+https://github.com/noahdgrant/webpki?rev=53d30a4db8c9c88664ed8d2615fc38678127a303#53d30a4db8c9c88664ed8d2615fc38678127a303"
+dependencies = [
+ "rustls-pki-types",
+ "untrusted",
 ]
 
 [[package]]
@@ -1466,36 +1503,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "time"
-version = "0.3.55"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
-dependencies = [
- "deranged",
- "num-conv",
- "powerfmt",
- "serde_core",
- "time-core",
- "time-macros",
-]
-
-[[package]]
-name = "time-core"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
-
-[[package]]
-name = "time-macros"
-version = "0.2.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
-dependencies = [
- "num-conv",
- "time-core",
-]
-
-[[package]]
 name = "tokio"
 version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1543,6 +1550,12 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "untrusted"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "version_check"

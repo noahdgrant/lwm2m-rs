@@ -30,22 +30,64 @@ cargo run -p lwm2m-tokio --example server coap://192.168.77.1:5683
 
 A watchdog starts the board again when it hangs. If the program that was on the board before had one with other settings, that one goes on, and resets the board once.
 
-There are two features:
+There are four features:
 
+- `dtls`: the board reaches the server over DTLS, with a pre-shared key. See below.
+- `raw-public-keys`: the same with [raw public keys](#with-raw-public-keys) in place of the pre-shared key.
 - `queue-mode`: the board registers in Queue Mode, and gives up its address for a minute when it may sleep.
-- `soak`: for a run of days. The board says over the debug probe (RTT) each minute how long it has run, what it takes of the heap and the stack, and what has happened, and after a fault which one it was. It also sends each temperature, takes another address every 20 minutes, and has an object with a value of up to 4,000 bytes. A `HardFault at 0x20000000, called from 0x20000001` right after flashing is not the program's: it is the end of the routine with which probe-rs writes the flash.
+- `soak`: for a run of days. The board says over the debug probe (RTT) each minute how long it has run, what it takes of the heap and the stack, and what has happened, and after a fault which one it was, or after a panic where in the code it was, as there is no room for its text. It also sends each temperature, takes another address every 20 minutes, and has an object with a value of up to 4,000 bytes. A `HardFault at 0x20000000, called from 0x20000001` right after flashing is not the program's: it is the end of the routine with which probe-rs writes the flash. It does not fit into the flash together with `raw-public-keys`: that would take 46 KiB more than there is.
 
+## With DTLS
+
+This has been built, and has not run on the board. The board has the identity and the key, in hex, that are there when it is built:
+
+```sh
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
+LWM2M_IDENTITY=my-device LWM2M_KEY=$(openssl rand -hex 16) cargo run --release --features dtls
+```
+
+It only fits into the 512 KiB of flash with that `opt-level`.
+
+Without them they are `my-device` and `000102030405060708090a0b0c0d0e0f`, which everyone knows, so that is for a test only. The identity is the endpoint name of the board too, as a server compares the two; without DTLS the name is the number of the chip. A product has a key of its own in each device, and keeps it where nobody can read it. The server then is this, with the same identity and key:
+
+```sh
+cargo run -p lwm2m-tokio --example server coaps://192.168.77.1:5684 my-device 000102030405060708090a0b0c0d0e0f
+```
+
+The key exchange and the nonces draw from the random number generator of the chip, with its bias correction on.
+
+### With raw public keys
+
+CoAP has raw public keys as mandatory (RFC 7252, section 9). This has been built, and has not run on the board:
+
+```sh
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out board.pem
+LWM2M_PRIVATE_KEY=$(openssl pkcs8 -topk8 -nocrypt -in board.pem -outform DER | xxd -p -c 0) \
+LWM2M_PUBLIC_KEY=$(openssl pkey -in board.pem -pubout -outform DER | xxd -p -c 0) \
+LWM2M_SERVER_PUBLIC_KEY=$(openssl pkey -pubin -in server.pem -outform DER | xxd -p -c 0) \
+LWM2M_IDENTITY=my-device cargo run --release --features raw-public-keys
+```
+
+`server.pem` is the public key of the server. That has to be one that takes raw public keys, such as Leshan's, or one made with `lwm2m-tokio`: the example server here has pre-shared keys only. Without these variables the board has the keys of an example in the LwM2M specification, and expects a key from the tests of this repository, which everyone knows.
+
+The board computes for 2 seconds or more before it first connects, and for 0.9 seconds or more before each later connection and in each handshake that does not go on with the last session, as the emulator counts its instructions. It does nothing else meanwhile, and its watchdog waits for 8 seconds.
+
+**Some 7 KiB of the 512 KiB of flash are left**, and that only as `.cargo/config.toml` has the smaller SHA-256 of the crate `sha2`. An application with more to do needs a larger chip, or has to leave something out. When this example no longer fits, the linker ends the build with `will not fit in region 'FLASH'`, and `scripts/example.sh` says what that means.
 
 ## Size
 
-What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
+What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`, or `"z"` with DTLS:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 381 KiB | 78 KiB |
+| With the client | 441 KiB | 79 KiB |
+| With the client and DTLS (`--features dtls`) | 446 KiB | 103 KiB |
+| With the client and raw public keys (`--features raw-public-keys`) | 505 KiB | 103 KiB |
+| With the client and DTLS for a run of days (`--features soak,dtls`) | 492 KiB | 107 KiB |
 | Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
 
-Of the RAM, 56 KiB is the heap. The rest of the chip's 128 KiB is for the stack.
+Of the RAM, 56 KiB is the heap, and 80 KiB with DTLS, as a handshake can take 15 KiB of it when someone forges datagrams. The README of the [STM32 example](../stm32-nucleo#with-dtls) says what DTLS takes of the heap and the stack, in an emulator. The rest of the chip's 128 KiB is for the stack.
 
 This is what it took on the board, with the `soak` feature, which measures it. The column on the right is from an emulated Cortex-M4F with the objects of the [STM32 example](../stm32-nucleo), whose README says how that was measured. The objects and the requests were not the same in both.
 
@@ -60,7 +102,7 @@ This is what it took on the board, with the `soak` feature, which measures it. T
 
 The server that means harm sent random requests at the limits for 11 minutes, to a build with a heap of 48 KiB and without the large value. That is much less than was tried in the emulator, where random requests did use up a heap of 48 KiB, though not one of 64 KiB. The 56 KiB here is between the two, and is no guarantee.
 
-The stack was at most 13.1 KiB in all, with interrupts, and at least 45 KiB is there for it.
+The stack was at most 13.1 KiB in all, with interrupts, and at least 45 KiB is there for it. With DTLS 25 KiB is, or 21 KiB with `soak` too, and that has not run on the board. A handshake with raw public keys takes some 3 KiB more of it than one with a pre-shared key, and 2.5 KiB more of the heap. That was measured in the emulator, for the DTLS session alone.
 
 ## What has run on the board
 

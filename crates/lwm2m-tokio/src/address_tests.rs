@@ -15,9 +15,14 @@ use lwm2m_client::{
     Event as Said,
     bootstrap::Event as Bootstrapping,
     endpoint::{Config as EndpointConfig, Event as EndpointSaid},
-    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
+    objects::{
+        AccessControl, Credentials, Device, Security, SecurityAccount, Server as ServerObject,
+    },
 };
-use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    registration::{ProtocolVersion, Register},
+};
 use lwm2m_server::{Access, AnyNameFromAnywhere, Config, Event, Registration};
 use tokio::{
     net::UdpSocket,
@@ -28,8 +33,9 @@ use tokio::{
 };
 
 use crate::{
-    Bootstrap, BootstrapEvent, Client, ClientEvent, Connection, Connector, Endpoint, EndpointEvent,
-    Server, ServerTransport, UdpConnector, UdpPeer, UdpServer, transport::NEW_ADDRESS,
+    AccountConnector, Bootstrap, BootstrapEvent, Client, ClientEvent, Connection, Connector,
+    Endpoint, EndpointEvent, Server, ServerTransport, UdpConnector, UdpPeer, UdpServer,
+    transport::NEW_ADDRESS,
 };
 
 const HOME: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 10);
@@ -216,6 +222,45 @@ async fn a_device_with_a_new_address_registers_again_in_a_new_session() {
     assert_ne!(after.address, before.address);
 }
 
+/// The handshake is over then, and what came in it is not lost.
+#[cfg(feature = "dtls")]
+#[tokio::test]
+async fn an_alert_of_a_handshake_that_a_new_address_ends_is_noted() {
+    use crate::{DtlsConnector, PreSharedKey};
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let network = Network::new();
+    let key = PreSharedKey::new([7; 16]).unwrap();
+    let mut connector = DtlsConnector::new(&address.to_string(), "device", key).unwrap();
+    connector.udp = often(connector.udp).in_network(network.open());
+    let (client, mut events) = start(connector.outlast_alerts()).await;
+
+    let mut buffer = [0; 2048];
+    let (_, device) = server.recv_from(&mut buffer).await.unwrap();
+    let alert = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 40];
+    server.send_to(&alert, device).await.unwrap();
+    // A HelloVerifyRequest (RFC 6347, section 4.2.1). The device has the alert once it answers.
+    let mut verify = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 1, 0, 16];
+    verify.extend([3, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 254, 253, 1, 7]);
+    server.send_to(&verify, device).await.unwrap();
+    // The number of the message in the handshake.
+    while buffer[17..19] != [0, 1] {
+        tokio::select! {
+            received = server.recv_from(&mut buffer) => drop(received.unwrap()),
+            event = events.recv() => panic!("the alert has ended the handshake: {event:?}"),
+        }
+    }
+    network.set(&[AWAY]);
+    let event = events.recv().await.unwrap();
+    assert!(
+        matches!(&event, ClientEvent::Disconnected(error) if error.kind() == NEW_ADDRESS),
+        "{event:?}"
+    );
+    let noted = client.with_objects(|objects| objects.0.accounts[&0].tls_alert);
+    assert_eq!(noted.await.unwrap(), Some(40));
+}
+
 #[tokio::test]
 async fn a_device_that_loses_its_network_and_gets_the_same_address_goes_on() {
     let mut network = Network::new();
@@ -307,7 +352,7 @@ async fn a_register_that_is_under_way_is_sent_again_from_the_new_address() {
 
 #[tokio::test]
 async fn a_device_registers_again_only_with_the_server_that_it_has_another_address_for() {
-    type Objects = (Security, ServerObject, Device);
+    type Objects = (Security, ServerObject, Device, AccessControl);
 
     let mut networks = [Network::new(), Network::new()];
     let (mut first, first_address) = udp_server().await;
@@ -369,7 +414,7 @@ async fn a_connection_has_the_address_that_the_system_picks() {
     // Without an address of the test: what the system says of a connection has to stay the same.
     let (_server, address) = udp_server().await;
     let connector = UdpConnector::new(&address.to_string()).unwrap();
-    let mut connection = connector.connect().await.unwrap();
+    let mut connection = connector.connect(ProtocolVersion::V1_1).await.unwrap();
     tokio::time::pause();
     for _ in 0..3 {
         tokio::time::advance(Duration::from_secs(60)).await;
@@ -391,7 +436,7 @@ async fn a_connection_checks_as_often_as_it_is_told_and_at_most_once_a_second() 
     ] {
         let mut network = Network::new();
         let connector = connector.in_network(network.open());
-        let mut connection = connector.connect().await.unwrap();
+        let mut connection = connector.connect(ProtocolVersion::V1_1).await.unwrap();
         network.asked.recv().await.unwrap();
         let minute = Duration::from_millis(60_500);
         let received = tokio::time::timeout(minute, connection.receive(&mut [0; 16])).await;
@@ -404,7 +449,11 @@ async fn a_connection_checks_as_often_as_it_is_told_and_at_most_once_a_second() 
 async fn many_datagrams_in_a_row_have_one_check() {
     let (_server, address) = udp_server().await;
     let network = Network::new();
-    let mut connection = network.connector(address).connect().await.unwrap();
+    let mut connection = network
+        .connector(address)
+        .connect(ProtocolVersion::V1_1)
+        .await
+        .unwrap();
     for asked in 1..4 {
         for _ in 0..5 {
             connection.send(b"").await.unwrap();
@@ -439,7 +488,7 @@ struct ScriptedConnection {
 impl Connector for Scripted {
     type Connection = ScriptedConnection;
 
-    async fn connect(&self) -> io::Result<ScriptedConnection> {
+    async fn connect(&self, _: ProtocolVersion) -> io::Result<ScriptedConnection> {
         let number = self.connected.fetch_add(1, Ordering::Relaxed);
         assert!(number < 100, "it tries again without a pause");
         let number = usize::try_from(number).unwrap();
@@ -649,5 +698,153 @@ async fn a_bootstrap_fails_when_its_connection_ends_and_not_when_the_device_move
         tokio::spawn(async move { bootstrap.run(&mut objects).await.map(drop) });
         bootstrap_failed(&mut events).await;
         assert_eq!(connected.load(Ordering::Relaxed), expected);
+    }
+}
+
+/// A server that never answers, and a name that stands for it first and then for the other one.
+async fn silent_before(address: SocketAddr) -> (UdpSocket, [SocketAddr; 2]) {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addresses = [silent.local_addr().unwrap(), address];
+    (silent, addresses)
+}
+
+fn named(addresses: &[SocketAddr]) -> UdpConnector {
+    let connector = UdpConnector::new("lwm2m.example.com:5683").unwrap();
+    connector.resolved_to(addresses)
+}
+
+#[tokio::test]
+async fn each_address_of_a_name_has_its_turn_and_the_one_that_answers_is_kept() {
+    let mut sockets = Vec::new();
+    for _ in 0..3 {
+        sockets.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    }
+    let addresses: Vec<_> = (sockets.iter().map(|it| it.local_addr().unwrap())).collect();
+    let mut buffer = [0; 16];
+    let mut earlier = named(&addresses);
+    // Nobody answers in the first round, and the second in the other.
+    for (turn, answers) in [
+        (0, false),
+        (1, false),
+        (2, false),
+        (0, false),
+        (1, true),
+        (1, true),
+    ]
+    .into_iter()
+    // Silent now. So the one comes that was not tried since, and then it begins anew.
+    .chain([(1, false), (2, false), (1, false), (0, false)])
+    {
+        // As an endpoint does.
+        let mut connector = named(&addresses);
+        connector.go_on_from(&earlier);
+        let mut connection = connector.connect(ProtocolVersion::V1_1).await.unwrap();
+        connection.send(b"ping").await.unwrap();
+        let (_, device) = soon(sockets[turn].recv_from(&mut buffer)).await.unwrap();
+        if answers {
+            sockets[turn].send_to(b"pong", device).await.unwrap();
+            soon(connection.receive(&mut buffer)).await.unwrap();
+        }
+        earlier = connector;
+    }
+    // Another server at the same addresses begins with the first.
+    let other = UdpConnector::new("other.example.com:5683").unwrap();
+    let mut other = other.resolved_to(&addresses);
+    other.go_on_from(&earlier);
+    let mut connection = other.connect(ProtocolVersion::V1_1).await.unwrap();
+    connection.send(b"ping").await.unwrap();
+    soon(sockets[0].recv_from(&mut buffer)).await.unwrap();
+}
+
+/// An endpoint makes a connector for each connection.
+#[tokio::test]
+async fn an_endpoint_goes_on_to_the_next_address_when_the_first_does_not_answer() {
+    let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (mut server, address) = udp_server().await;
+    let (_silent, of_server) = silent_before(address).await;
+    let (_other, of_bootstrap) = silent_before(bootstrap.local_addr().unwrap()).await;
+
+    let mut config = EndpointConfig::default();
+    for exchange in [
+        &mut config.client.transfers.exchange,
+        &mut config.bootstrap.transfers.exchange,
+    ] {
+        exchange.ack_timeout = Duration::from_millis(50);
+        exchange.max_retransmit = 1;
+        exchange.free_slot_early = true;
+    }
+    config.client.retry.timer = Duration::from_millis(50);
+    config.bootstrap.retry.timer = Duration::from_millis(50);
+    let start = async |account: SecurityAccount, addresses: [SocketAddr; 2]| {
+        let mut objects = (
+            Security::default(),
+            ServerObject::default(),
+            Device::default(),
+        );
+        if account.short_server_id.is_some() {
+            objects.1 = ServerObject::new(1, 300);
+        }
+        objects.0.accounts.insert(0, account);
+        let connect = move |objects: &(Security, ServerObject, Device), instance| {
+            let connector = AccountConnector::new(&objects.0.accounts[&instance]);
+            connector.map(|connector| connector.resolved_to(&addresses))
+        };
+        let parameters = Register::new("device", 300);
+        let (endpoint, driver) =
+            Endpoint::new(connect, parameters, objects, config.clone()).unwrap();
+        tokio::spawn(driver.run());
+        endpoint.start().await.unwrap();
+        endpoint
+    };
+
+    let uri = "coap://lwm2m.example.com";
+    let account = SecurityAccount::server(1, uri, Credentials::None);
+    let _registers = start(account, of_server).await;
+    server.registered().await;
+
+    let account = SecurityAccount::bootstrap(uri, Credentials::None);
+    let _bootstraps = start(account, of_bootstrap).await;
+    // The Bootstrap-Request.
+    let mut buffer = [0; 1024];
+    soon(bootstrap.recv_from(&mut buffer)).await.unwrap();
+}
+
+/// Anyone can send a datagram that is no handshake.
+#[cfg(feature = "dtls")]
+#[tokio::test]
+async fn a_dtls_handshake_that_is_not_done_has_the_next_go_to_another_address() {
+    use crate::{DtlsConnector, DtlsServer, PreSharedKey};
+
+    let key = PreSharedKey::new([7; 16]).unwrap();
+    let known = key.clone();
+    let transport = DtlsServer::bind("127.0.0.1:0", move |_: &[u8]| Some(known.clone())).await;
+    let mut transport = transport.unwrap();
+    let (silent, addresses) = silent_before(transport.local_addr().unwrap()).await;
+    tokio::spawn(async move { while transport.receive(&mut [0; 2048]).await.is_ok() {} });
+    let connector = || {
+        let host = "lwm2m.example.com:5684";
+        let mut connector = DtlsConnector::new(host, "device", key.clone()).unwrap();
+        connector.udp = connector.udp.resolved_to(&addresses);
+        connector
+    };
+
+    let mut buffer = [0; 2048];
+    let first = connector();
+    tokio::select! {
+        result = first.connect(ProtocolVersion::V1_1) => panic!("{result:?}"),
+        () = async {
+            let (_, device) = silent.recv_from(&mut buffer).await.unwrap();
+            silent.send_to(b"no handshake", device).await.unwrap();
+            // It was sent again, so the device has had the other.
+            silent.recv_from(&mut buffer).await.unwrap();
+        } => {}
+    }
+    let mut earlier = first;
+    // The one that has answered is kept.
+    for _ in 0..2 {
+        let mut next = connector();
+        next.go_on_from(&earlier);
+        soon(next.connect(ProtocolVersion::V1_1)).await.unwrap();
+        earlier = next;
     }
 }

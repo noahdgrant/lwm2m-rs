@@ -2,33 +2,35 @@ use alloc::{collections::VecDeque, vec::Vec};
 use core::{
     cell::{RefCell, RefMut},
     future::{Future, pending, poll_fn},
+    mem,
     pin::pin,
     task::{Context, Poll, Waker},
     time::Duration,
 };
 
-use embassy_futures::{
-    poll_once,
-    select::{select, select4},
-};
-use embassy_net::{
-    IpAddress, IpEndpoint, Stack,
-    udp::{PacketMetadata, UdpMetadata, UdpSocket},
-};
+use embassy_futures::select::{select, select4};
+use embassy_net::{IpAddress, IpEndpoint, Stack, udp::PacketMetadata};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Instant, Timer};
 use lwm2m_client::{
-    Answer, Config, Error, Event, Failure, Objects, RegistrationError, SendValuesError, Sleep,
-    Ticket,
+    AccountState, Answer, Config, Error, Event, Failure, Objects, RegistrationError,
+    SendValuesError, Sleep, Ticket, bootstrap::Changes,
 };
 use lwm2m_core::{
     data::{DataFormat, Node},
     path::Path,
     random::Random,
-    registration::{Register, Update},
+    registration::{ProtocolVersion, Register, Update},
 };
 
-use crate::time::{instant, now};
+#[cfg(feature = "dtls")]
+use crate::DtlsFailure;
+#[cfg(feature = "dtls")]
+use crate::link::Last;
+use crate::{
+    link::{Arrived, Ending, Link, Machine, Remote},
+    time::{instant, now},
+};
 
 /// How many events wait for [`Client::next_event`].
 const EVENT_CAPACITY: usize = 16;
@@ -77,8 +79,9 @@ pub fn default_client_config() -> Config {
 /// `N` is the longest datagram that can be received. One that is sent can have twice that, if no
 /// other waits to be sent and the network takes it in one packet. A longer one is lost, each way.
 ///
-/// The default has room for a block of 1024 bytes and its options: with a smaller one, make
-/// [`block_size`](lwm2m_core::blockwise::Params::block_size) smaller too.
+/// The default has room for a block of 1024 bytes and its options, also with the 29 bytes that DTLS
+/// adds to each datagram: with a smaller one, give what is left to
+/// [`limit_messages`](lwm2m_core::blockwise::Params::limit_messages) too.
 ///
 /// A `static` is the place for them, such as in a `ConstStaticCell` of `static_cell`. That way they
 /// are never on the stack, and as they are all zeros they take no flash.
@@ -187,6 +190,9 @@ impl<E: Waits> Waiting<E> {
 
 struct State<O, R> {
     client: lwm2m_client::Client<R>,
+    /// Whether the server is reached over DTLS, once [`Client::run`] was called.
+    is_secure: Option<bool>,
+    version: ProtocolVersion,
     objects: O,
     waiting: Waiting<Event>,
     /// The device's address, while it has one and the link is up.
@@ -195,11 +201,69 @@ struct State<O, R> {
     last_address: Option<IpAddress>,
     /// Whether the client waits to register again after an attempt that had no network.
     failed_offline: bool,
+    /// Whether there is a handshake.
+    is_connecting: bool,
+    /// What the events say about the session.
+    ending: Ending,
+    #[cfg(feature = "dtls")]
+    dtls_failure: Option<DtlsFailure>,
+    /// The last session with the server.
+    #[cfg(feature = "dtls")]
+    last_session: Last,
+}
+
+impl<O: Objects, R: Random> Machine for State<O, R> {
+    #[cfg(feature = "dtls")]
+    fn random(&mut self, bytes: &mut [u8]) {
+        self.client.fill_random(bytes);
+    }
+
+    #[cfg(feature = "dtls")]
+    fn last_session(&mut self) -> &mut Last {
+        &mut self.last_session
+    }
+
+    fn arrived(&mut self, arrived: Arrived<'_>) {
+        match arrived {
+            Arrived::Datagram(datagram) => {
+                self.client.receive(datagram, &mut self.objects, now());
+            }
+            #[cfg(feature = "dtls")]
+            Arrived::Connected => {
+                self.dtls_failure = None;
+                self.client.reconnected(now());
+            }
+            #[cfg(feature = "dtls")]
+            Arrived::Failed {
+                was_connected,
+                failure,
+            } => {
+                self.dtls_failure = Some(failure);
+                if let Some(alert) = failure.alert() {
+                    self.client.alert_received(alert, &mut self.objects, now());
+                }
+                // A client that could not connect is not registered: that needs a session, and
+                // each new one has it register again. Its retransmissions try again, until they
+                // end.
+                if was_connected {
+                    self.client.disconnected(now());
+                }
+            }
+            #[cfg(feature = "dtls")]
+            Arrived::Alert(alert) => {
+                self.client.alert_received(alert, &mut self.objects, now());
+            }
+        }
+    }
 }
 
 impl<O, R: Random> State<O, R> {
     /// Takes note of the device's address, or that it has none now.
-    fn network(&mut self, address: Option<IpAddress>, now: Duration) {
+    fn network(&mut self, link: &mut Link<'_>, address: Option<IpAddress>, now: Duration)
+    where
+        O: Objects,
+    {
+        link.address = address;
         if address == self.address {
             return;
         }
@@ -207,6 +271,7 @@ impl<O, R: Random> State<O, R> {
         if address.is_none() {
             return;
         }
+        link.network_is_back(address == self.last_address, self);
         if address == self.last_address && self.client.is_registered() {
             // The server may have given up on a request to the device in the meantime.
             self.client.update(now);
@@ -221,12 +286,26 @@ impl<O, R: Random> State<O, R> {
         }
     }
 
+    fn transmit(&mut self, link: &mut Link<'_>, buffer: &mut [u8])
+    where
+        O: Objects,
+    {
+        while let Some(datagram) = self.client.poll_transmit(now()) {
+            if !link.send(&datagram, buffer, self) {
+                self.client.not_sent(&datagram);
+            }
+        }
+    }
+
     /// Takes the events from the client, and wakes who waits for one.
     fn collect(&mut self) {
         while let Some(event) = self.client.poll_event() {
             let retries =
                 matches!(&event, Event::RegisterFailed { retry_at, .. } if retry_at.is_some());
             self.failed_offline = retries && self.address.is_none();
+            if cfg!(feature = "dtls") {
+                self.ending.note(&event);
+            }
             if let Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure) = &event
                 && matches!(failure, Failure::TimedOut | Failure::Expired)
                 && !self.client.has_outstanding(now())
@@ -268,22 +347,32 @@ impl<O: Objects, R: Random> Client<O, R> {
     ///
     /// No method of `objects` may call one of this client: that panics.
     ///
-    /// `random` is the device's cryptographically secure source, such as its hardware one.
+    /// `random` is the device's cryptographically secure source, such as its hardware one. Clones of
+    /// it, such as for another client, have to draw from the same source and not repeat its numbers.
     pub fn new(
         parameters: Register,
         mut objects: O,
         config: Config,
         random: R,
     ) -> Result<Self, RegistrationError> {
+        let version = parameters.version;
         let client = lwm2m_client::Client::new(parameters, &mut objects, config, random)?;
         Ok(Self {
             state: RefCell::new(State {
                 client,
+                is_secure: None,
+                version,
                 objects,
                 waiting: Waiting::new(),
                 address: None,
                 last_address: None,
                 failed_offline: false,
+                is_connecting: false,
+                ending: Ending::default(),
+                #[cfg(feature = "dtls")]
+                dtls_failure: None,
+                #[cfg(feature = "dtls")]
+                last_session: Last::default(),
             }),
             changed: Signal::new(),
         })
@@ -300,7 +389,20 @@ impl<O: Objects, R: Random> Client<O, R> {
         self.state().client.set_server_host(host);
     }
 
-    /// Runs the client with the server at this address, over CoAP without security.
+    /// Says the whole URI of the server, for one with a path or a query: see
+    /// [`lwm2m_client::Client::set_server_uri`]. Whether there is security is for the [`Remote`] of
+    /// [`run`](Self::run) to say, whatever the scheme is.
+    pub fn set_server_uri(&self, uri: &str) {
+        let mut state = self.state();
+        state.client.set_server_uri(uri);
+        if let Some(is_secure) = state.is_secure {
+            state.client.set_secure(is_secure);
+        }
+    }
+
+    /// Runs the client with the server at this address, over CoAP without security, or with a key
+    /// over [DTLS](crate#dtls): see [`Remote`]. Without a key the client registers only with an endpoint
+    /// name ([`lwm2m_client::Client::set_secure`]).
     ///
     /// It never returns, and may be dropped at any time, which stops the client without telling
     /// the server. Run it again to go on, also with another server: a client that was registered
@@ -338,10 +440,9 @@ impl<O: Objects, R: Random> Client<O, R> {
     pub async fn run<const N: usize>(
         &self,
         stack: Stack<'_>,
-        server: impl Into<IpEndpoint>,
+        server: impl Into<Remote>,
         buffers: &mut Buffers<N>,
     ) -> ! {
-        let server = server.into();
         let Buffers {
             received,
             sent,
@@ -349,29 +450,34 @@ impl<O: Objects, R: Random> Client<O, R> {
         } = buffers;
         let mut received_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
         let mut sent_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
-        let mut socket = UdpSocket::new(
+        let mut link = Link::new(
             stack,
             &mut received_metadata,
             received.as_flattened_mut(),
             &mut sent_metadata,
             sent.as_flattened_mut(),
         );
-        let bound = socket.bind(0);
-        debug_assert!(bound.is_ok(), "a new socket can be bound to a free port");
+        let server = server.into();
+        let is_secure = server.is_secure();
+        link.open(server, self.state().version);
         {
             let mut state = self.state();
+            state.is_secure = Some(is_secure);
+            state.client.set_secure(is_secure);
             state.address = None;
             state.last_address = None;
+            state.is_connecting = false;
+            state.ending = Ending::default();
         }
 
         loop {
-            let address = own_address(&stack, &server);
-            let timeout = self.work(&socket, &server, address, datagram);
+            let address = own_address(&stack, &link.server);
+            let timeout = self.work(&mut link, address, datagram);
             select4(
-                socket.wait_recv_ready(),
+                link.wait_receive_ready(),
                 self.changed.wait(),
                 until(timeout),
-                until_changed(&stack, &server, address),
+                until_changed(&stack, &link.server, address),
             )
             .await;
         }
@@ -380,40 +486,44 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// Does all that there is to do now. Returns when there is more, if nothing happens before.
     fn work(
         &self,
-        socket: &UdpSocket<'_>,
-        server: &IpEndpoint,
+        link: &mut Link<'_>,
         address: Option<IpAddress>,
         buffer: &mut [u8],
     ) -> Option<Duration> {
         let mut state = self.state();
         let state = &mut *state;
-        state.network(address, now());
-        while let Poll::Ready(received) = poll_once(socket.recv_from(buffer)) {
-            if let Ok((length, from)) = received
-                && is_from(&from, server, address)
-            {
-                let datagram = buffer.get(..length).unwrap_or_default();
-                state.client.receive(datagram, &mut state.objects, now());
-            }
-        }
+        state.network(link, address, now());
+        while link.receive(buffer, state) {}
+        link.handle_timeout(buffer, state);
         if state.client.poll_timeout().is_some_and(|at| at <= now()) {
             state.client.handle_timeout(&mut state.objects, now());
         }
-        // It may have the client send something.
+        // It may have the client send something, and says whether that needs a new session.
         state.collect();
-        loop {
-            let now = now();
-            let Some(datagram) = state.client.poll_transmit(now) else {
-                break;
-            };
-            // One that there is no room for is lost, as it may be on its way. Waiting for room would
-            // let the server make the client hold more and more answers.
-            if address.is_none() || !is_sent(socket, &datagram, *server) {
-                state.client.not_sent(&datagram);
-            }
+        if !link.is_plain() && mem::take(&mut state.ending.now) {
+            link.renew(buffer);
+            // The next session does not wait for a request of this one.
+            state.client.reconnected(now());
         }
+        state.transmit(link, buffer);
+        if !link.is_plain() && mem::take(&mut state.ending.then) {
+            link.close(buffer);
+            // For when the application has it register again.
+            state.client.reconnected(now());
+            state.transmit(link, buffer);
+        }
+        if link.is_worn() && state.client.is_quiet() {
+            link.close(buffer);
+            // It registers, which begins the next session (LwM2M Transport 1.1, section 6.4.3).
+            state.client.reconnected(now());
+            state.transmit(link, buffer);
+        }
+        state.is_connecting = link.is_connecting();
         state.collect();
-        state.client.poll_timeout()
+        let timeout = state.client.poll_timeout().into_iter();
+        #[cfg(feature = "dtls")]
+        let timeout = timeout.chain(state.last_session.forget_old(now()));
+        timeout.chain(link.poll_timeout()).min()
     }
 
     /// Has the client do something, and the task that runs it look at what comes of that.
@@ -494,6 +604,21 @@ impl<O: Objects, R: Random> Client<O, R> {
         self.tell(|client, objects, now| client.values_changed(path, objects, now));
     }
 
+    /// Says that a bootstrap has changed the objects, which have these changes already, and gives whether
+    /// this client can go on ([`lwm2m_client::Client::bootstrapped`]). It is for a device that
+    /// bootstraps a copy of the objects while this client runs. They have to have the Security object.
+    ///
+    /// With [`AccountState::Renewed`] the connection has to be made again, to the server and with the
+    /// credentials that are there now: end [`run`](Self::run), which closes it, and make a new client of
+    /// what [`into_objects`](Self::into_objects) gives, which you tell to [`register`](Self::register).
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
+    pub fn bootstrapped(&self, changes: &Changes) -> AccountState {
+        self.tell(|client, objects, now| client.bootstrapped(changes, objects, now))
+    }
+
     /// Sends values that the server did not ask for ([`lwm2m_client::Client::send_values`]).
     /// [`Event::Sent`] or [`Event::SendFailed`] says what came of it, and until then there is no
     /// other.
@@ -541,6 +666,25 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// In a method of an object of this client.
     pub fn is_registered(&self) -> bool {
         self.state().client.is_registered()
+    }
+
+    /// Why there is no DTLS session with the server: the last one failed, or could not be made.
+    /// `None` once there is one. [`Event::RegisterFailed`] and [`Event::RegistrationLost`] are when
+    /// to look.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
+    #[cfg(feature = "dtls")]
+    pub fn dtls_failure(&self) -> Option<DtlsFailure> {
+        self.state().dtls_failure
+    }
+
+    /// Whether it has a session for the next handshake to go on with. It is for tests.
+    #[cfg(feature = "dtls")]
+    #[doc(hidden)]
+    pub fn has_kept_session(&self) -> bool {
+        self.state().last_session.is_there()
     }
 
     /// Ends the client, and gives back its objects. The server is not told, but the objects are of
@@ -619,7 +763,9 @@ impl<O: Objects, R: Random> Client<O, R> {
     pub async fn may_sleep(&self) -> Option<Instant> {
         let ask = || {
             let state = self.state();
-            (state.client.may_sleep(), state.waiting.turn)
+            // The client only hears of a new session once it is there.
+            let sleep = state.client.may_sleep().filter(|_| !state.is_connecting);
+            (sleep, state.waiting.turn)
         };
         until_sleep(ask, |turn, cx| self.state().waiting.poll_turn(turn, cx)).await
     }
@@ -648,23 +794,6 @@ pub(crate) async fn until(time: Option<Duration>) {
         Some(time) => Timer::at(instant(time)).await,
         None => pending().await,
     }
-}
-
-/// Gives a datagram to the network stack. Gives whether it has taken it: it does not wait for room.
-pub(crate) fn is_sent(socket: &UdpSocket<'_>, datagram: &[u8], to: IpEndpoint) -> bool {
-    matches!(poll_once(socket.send_to(datagram, to)), Poll::Ready(Ok(())))
-}
-
-/// Whether a datagram is from this server, and was sent to this address of the device. The stack also
-/// gives those that were sent to a multicast or a broadcast address, and no request has to be taken
-/// from one (RFC 7252, section 11.3).
-pub(crate) fn is_from(
-    datagram: &UdpMetadata,
-    server: &IpEndpoint,
-    address: Option<IpAddress>,
-) -> bool {
-    datagram.endpoint == *server
-        && (datagram.local_address).is_none_or(|sent_to| Some(sent_to) == address)
 }
 
 /// The address the device reaches the server from, if the network is up.

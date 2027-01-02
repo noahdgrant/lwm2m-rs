@@ -1,4 +1,4 @@
-use std::{convert::Infallible, fmt, io, sync::Arc};
+use std::{collections::BTreeSet, convert::Infallible, fmt, io, sync::Arc};
 
 use lwm2m_core::bootstrap::BootstrapRequest;
 use lwm2m_server::bootstrap::{Access, Config, Event, Provider, StartError};
@@ -24,6 +24,9 @@ pub enum BootstrapStartError {
     Closed,
     /// Nothing can be sent to the device. Over DTLS it has no session.
     NotReachable(Arc<io::Error>),
+    /// The device has a session, but not one that was made for this bootstrap: something was sent in it
+    /// already. [`BootstrapHandle::start`] says what to do.
+    SessionUsed,
     /// The state machine says why.
     Start(StartError),
 }
@@ -33,6 +36,9 @@ impl fmt::Display for BootstrapStartError {
         match self {
             Self::Closed => Closed.fmt(f),
             Self::NotReachable(error) => write!(f, "the device cannot be reached: {error}"),
+            Self::SessionUsed => {
+                f.write_str("a new session is needed, as something was sent in this one")
+            }
             Self::Start(error) => error.fmt(f),
         }
     }
@@ -72,16 +78,40 @@ impl<A> BootstrapHandle<A> {
     /// answers there gets the whole configuration.
     ///
     /// A device may not be there any more, without having noticed. A NAT on the way often forgets it
-    /// within minutes when nothing is sent. Over DTLS a session ends after 25 hours of silence by
-    /// default, and when this server restarts. Until then each device that keeps one takes one of the
-    /// sessions that the server has room for.
+    /// within minutes when nothing is sent.
     ///
-    /// Over DTLS it is the `DtlsPeer` of an event, and the device has to have a session, as only a
-    /// device can start one. So a device that has bootstrapped can be configured again for as long
-    /// as it keeps that connection, or over a new one that it has made since. One that has never
-    /// connected cannot, and nor can one that has closed its session, as many do once they are
-    /// configured. That is [`NotReachable`](BootstrapStartError::NotReachable) at once, unless the
-    /// device has gone without a word: then there is an event when it does not answer.
+    /// # Over DTLS
+    ///
+    /// `device` is the `DtlsPeer` of an event, or the one that `DtlsHandle::connect` gives. An earlier
+    /// one of the same device stands for the session that the device has now.
+    ///
+    /// Each bootstrap needs a session made for it (LwM2M 1.0.2, section 5.2.5). A session counts as that
+    /// until the first message is sent in it, by either side, however long ago it was made and whoever
+    /// made it: nothing else can have made use of it. So these do:
+    ///
+    /// - one that `DtlsHandle::connect` has just made, with a device that lets it, and
+    /// - one that the device has made to wait for this, as the `Endpoint` of this project does with
+    ///   `listen` in its configuration. It makes another some seconds after each bootstrap.
+    ///
+    /// In any other this is [`SessionUsed`](BootstrapStartError::SessionUsed), such as in the one that
+    /// the device has asked for its last bootstrap in, and in one of an earlier start that has finished.
+    /// Nothing is sent then. Connect to the device again, or wait until it makes another session, if it
+    /// is one that does. While the device is being configured in it, it is
+    /// [`UnderWay`](StartError::UnderWay): do not connect then, which would end that.
+    ///
+    /// When a start fails, also because the device refuses the first request, the server ends the session
+    /// and tells the device, which can then make another. It says so again when the device sends something
+    /// in it, and by itself less and less often, up to once an hour, for
+    /// [`idle_timeout`](crate::DtlsConfig::idle_timeout). So a device that heard nothing learns of it once
+    /// it can be reached again, at the same address. A server that restarts does not know of it any more.
+    ///
+    /// This is only about what is started here. A device that asks for a bootstrap is answered in the
+    /// session that it asks in, as it is for the device to make that for it.
+    ///
+    /// Without a session this is [`NotReachable`](BootstrapStartError::NotReachable) at once, unless the
+    /// device has gone without a word: then there is an event when it does not answer. A session ends
+    /// after 25 hours of silence by default, and when this server restarts. Until then each device that
+    /// keeps one takes one of the sessions that the server has room for.
     pub async fn start(
         &self,
         device: impl Into<A>,
@@ -140,6 +170,8 @@ pub struct BootstrapServer<T: ServerTransport, P, C = <T as ServerTransport>::Ac
     /// For the handles. It also keeps the other end from closing.
     sender: mpsc::Sender<Start<T::Peer>>,
     commands: mpsc::Receiver<Start<T::Peer>>,
+    /// The devices that are being configured without having asked.
+    started: BTreeSet<T::Peer>,
     clock: Clock,
 }
 
@@ -165,9 +197,11 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
     /// With [`AnyNameFromAnywhere`](lwm2m_server::AnyNameFromAnywhere) a device gets the
     /// configuration of any name it sends, with the keys in it.
     pub fn with_access(transport: T, config: Config, provider: P, access: C) -> Self {
-        let server = lwm2m_server::bootstrap::BootstrapServer::with_access(
+        let mut server = lwm2m_server::bootstrap::BootstrapServer::with_access(
             config, OsRandom, provider, access,
         );
+        server.set_identity(T::identity);
+        server.set_max_message(T::max_message);
         let (sender, commands) = mpsc::channel(COMMAND_CAPACITY);
         Self {
             server,
@@ -175,6 +209,7 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
             events: broadcast::channel(EVENT_CAPACITY).0,
             sender,
             commands,
+            started: BTreeSet::new(),
             clock: Clock::new(),
         }
     }
@@ -204,6 +239,7 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
         let mut pause = ErrorPause::default();
         loop {
             while let Some(event) = self.server.poll_event() {
+                self.take_note(&event);
                 // It fails when nobody listens.
                 let _ = self.events.send(event);
             }
@@ -236,6 +272,22 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
         }
     }
 
+    /// Gives up the session in which a bootstrap that this server has started does not finish: the next
+    /// needs another, and the device may not know that it has to make one.
+    fn take_note(&mut self, event: &Event<T::Peer>) {
+        let (peer, has_finished) = match event {
+            Event::Finished { address, .. } => (address, true),
+            Event::Failed { address, .. }
+            | Event::Refused { address, .. }
+            | Event::Abandoned { address, .. } => (address, false),
+            _ => return,
+        };
+        // Unless the device has asked in it meanwhile.
+        if self.started.remove(peer) && !has_finished && !self.server.is_configuring(peer) {
+            self.transport.give_up(peer);
+        }
+    }
+
     fn start(&mut self, start: Start<T::Peer>) {
         let Start {
             peer,
@@ -244,8 +296,18 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
         } = start;
         let now = self.clock.now();
         let started = match self.transport.find(peer) {
+            Ok(peer) if !self.transport.is_unused(&peer) => {
+                Err(match self.server.is_configuring(&peer) {
+                    true => BootstrapStartError::Start(StartError::UnderWay),
+                    false => BootstrapStartError::SessionUsed,
+                })
+            }
             Ok(peer) => {
-                (self.server.start(peer, &request, now)).map_err(BootstrapStartError::Start)
+                let started = self.server.start(peer.clone(), &request, now);
+                if started.is_ok() {
+                    self.started.insert(peer);
+                }
+                started.map_err(BootstrapStartError::Start)
             }
             Err(error) => Err(BootstrapStartError::NotReachable(Arc::new(error))),
         };

@@ -15,7 +15,10 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
-    bootstrap::BootstrapRequest, path::Path, registration::Register, status::StatusCode,
+    bootstrap::BootstrapRequest,
+    path::Path,
+    registration::{ProtocolVersion, Register},
+    status::StatusCode,
 };
 use lwm2m_server::{
     AnyNameFromAnywhere, Config as ServerConfig, Event as ServerEvent, NamesByAddress, Refusal,
@@ -184,9 +187,9 @@ struct LossyConnection {
 impl Connector for Lossy {
     type Connection = LossyConnection;
 
-    async fn connect(&self) -> io::Result<LossyConnection> {
+    async fn connect(&self, version: ProtocolVersion) -> io::Result<LossyConnection> {
         Ok(LossyConnection {
-            connection: self.connector.connect().await?,
+            connection: self.connector.connect(version).await?,
             lose: Arc::clone(&self.lose),
         })
     }

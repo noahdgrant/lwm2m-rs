@@ -102,6 +102,52 @@ fn is_rejected(received: &[Received]) -> bool {
     matches!(received, [Received::Rejected(_)])
 }
 
+/// LwM2M Core 1.1.1, appendix E.6.
+#[test]
+fn a_notification_says_which_protocols_the_device_has_for_a_package() {
+    let protocols = |sequence, number: u16| {
+        let text = format!(r#"[{{"n":"/5/0/8/0","v":{number}}}]"#);
+        let mut packet = content(110, text);
+        observe::set_sequence(&mut packet, sequence);
+        packet
+    };
+    let (mut server, mut device, id) = registered(Config::default());
+    let support = Path::Resource(5, 0, 8);
+    server.observe(&id, &support.into(), START).unwrap();
+    let request = device.asked(&mut server, START);
+    device.respond(&mut server, &request, protocols(1, 0), START);
+    let uri = Path::Resource(5, 0, 1);
+    let value = Value::String("https://a/b".into());
+    let write = Request::write(uri, [Node::new(uri, value)]);
+    let refused = server.send(&id, &write, START);
+    assert_eq!(refused, Err(RequestError::Protocol));
+    notify(&mut server, &mut device, &request, protocols(2, 3), START);
+    assert!(server.send(&id, &write, START).is_ok());
+}
+
+/// LwM2M Core 1.1.1, appendix E.6.
+#[test]
+fn a_device_can_send_which_protocols_it_has_for_a_package() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let uri = Path::Resource(5, 0, 1);
+    let write = |uri_of: &str| {
+        let value = Value::String(uri_of.into());
+        Request::write(uri, [Node::new(uri, value)])
+    };
+    // Another value of the object says nothing of it.
+    let state = br#"[{"n":"/5/0/3","v":0}]"#;
+    assert_eq!(send(&mut server, &mut device, 110, state), "2.04");
+    let given = br#"[{"n":"/5/0/8/0","v":0}]"#;
+    assert!(server.send(&id, &write("https://a/b"), START).is_ok());
+    let asked = device.asked(&mut server, START);
+    let changed = response(ResponseType::Changed);
+    device.respond(&mut server, &asked, changed, START);
+    assert_eq!(send(&mut server, &mut device, 110, given), "2.04");
+    let refused = server.send(&id, &write("https://a/b"), START);
+    assert_eq!(refused, Err(RequestError::Protocol));
+    assert!(server.send(&id, &write("coap://a/b"), START).is_ok());
+}
+
 #[test]
 fn a_device_is_observed_until_the_application_stops() {
     let (mut server, mut device, id, observation, request) = observed();
@@ -760,15 +806,11 @@ fn a_last_notification_that_is_large_ends_the_observation() {
 
 #[test]
 fn a_last_notification_whose_first_block_is_no_use_ends_the_observation() {
-    let mut too_large = first_block(content(42, ""));
-    // 70,000 bytes.
-    too_large.add_option(CoapOption::Size2, vec![1, 0x11, 0x70]);
-    let mut invalid = first_block(response(ResponseType::NotFound));
-    invalid.payload.truncate(100);
-    for (last, failure) in [(too_large, Failure::TooLarge), (invalid, Failure::Invalid)] {
+    for last in [content(42, ""), response(ResponseType::NotFound)] {
         let (mut server, _, id, _, request) = package_observed();
-        // As it is, with the options that say how large it is.
-        let mut last = last;
+        // It is shorter than it says.
+        let mut last = first_block(last);
+        last.payload.truncate(100);
         last.set_token(request.get_token().to_vec());
         last.header.set_type(MessageType::NonConfirmable);
         last.header.message_id = 0x3333;
@@ -781,7 +823,7 @@ fn a_last_notification_whose_first_block_is_no_use_ends_the_observation() {
         else {
             panic!("{events:?}");
         };
-        assert_eq!(*result, Err(RequestError::Transfer(failure)));
+        assert_eq!(*result, Err(RequestError::Transfer(Failure::Invalid)));
         assert_eq!(*reason, ObservationEnd::Stopped);
         server.observe(&id, &PACKAGE.into(), START).unwrap();
     }

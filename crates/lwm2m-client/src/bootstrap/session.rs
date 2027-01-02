@@ -159,6 +159,14 @@ impl Session {
         let MessageClass::Request(method) = request.header.code else {
             return Err(NOT_ALLOWED);
         };
+        if let Some(mut response) = links::well_known(request, String::new) {
+            if response.header.code == MessageClass::Response(ResponseType::Content) {
+                // What a Bootstrap-Discover of all gives.
+                let changes = &self.changes;
+                response = self.discover(Path::Root, &mut View { objects, changes })?;
+            }
+            return Ok(Answer::Done(response));
+        }
         let segments = request.get_option(CoapOption::UriPath).into_iter();
         let segments: Vec<&str> = segments
             .flatten()
@@ -364,6 +372,11 @@ impl Session {
             }
         };
         let only_configurable = self.only_configurable;
+        let mut view = View {
+            objects: &mut *objects,
+            changes: &self.changes,
+        };
+        let is_there = instance.is_some_and(|id| view.instances(object).contains(&id));
         let target =
             find(objects, object).filter(|found| is_open_to_bootstrap(*found, only_configurable));
         let Some(target) = target else {
@@ -372,13 +385,21 @@ impl Session {
         };
         let definition = target.definition();
         let multiple = definition.multiple;
-        // What the device says itself, and cannot be told. An optional one is left out, as one that the
-        // object does not have, and a write of another is refused.
+        // What the device says itself. A write of it is taken, and the value is the one that the device
+        // has: State (3) of Firmware Update "is set by the LwM2M Client" (LwM2M Core 1.1.1, appendix E.6).
+        let is_own = |resource: &Resource| {
+            let is_fixed = definition.configurable && resource.fixed;
+            !only_configurable && is_fixed && !operate::is_writable(resource)
+        };
+        let own: Vec<Resource> = (definition.resources.iter())
+            .filter(|resource| is_own(resource))
+            .copied()
+            .collect();
+        // What is not taken. An optional one is left out, as one that the object does not have, and a
+        // write of another is refused.
         let is_left_out = |resource: &&Resource| match only_configurable {
             true => resource.fixed,
-            false => {
-                (resource.fixed || !definition.configurable) && !operate::is_writable(resource)
-            }
+            false => !definition.configurable && !operate::is_writable(resource),
         };
         let left_out: Vec<Resource> = (definition.resources.iter())
             .filter(is_left_out)
@@ -389,6 +410,10 @@ impl Session {
             .copied()
             .collect();
         let there = target.instances();
+        // An object is asked only about the instances that it has.
+        let has_it = instance
+            .zip(id)
+            .is_some_and(|(instance, id)| there.contains(&instance) && target.has(instance, id));
 
         let format = dispatch::known_format(dispatch::content_format(request)?, self.version)
             .ok_or(ResponseType::UnsupportedContentFormat)?;
@@ -428,9 +453,20 @@ impl Session {
                 return Err(wrong(why));
             }
         }
+        for resource in &own {
+            // An instance cannot be made with what only the device can say.
+            if id == Some(resource.id) && !(is_there && (has_it || resource.mandatory)) {
+                return Err(wrong("the device does not have the resource"));
+            }
+            for values in written.values_mut() {
+                values.remove(&resource.id);
+            }
+        }
         if let Some(instance) = instance {
             let values = written.entry(instance).or_default();
+            let is_own = |id| own.iter().any(|resource| resource.id == id);
             if let Some(id) = id
+                && !is_own(id)
                 && values.is_empty()
             {
                 let resource = resources.iter().find(|resource| resource.id == id);
@@ -487,6 +523,10 @@ impl Session {
                 continue;
             }
             if id.is_some() {
+                if values.is_empty() {
+                    // It is of the device itself, which is not told.
+                    continue;
+                }
                 let there = there.contains(&instance);
                 self.changes.update(object, instance, values, there);
             } else {
@@ -661,6 +701,9 @@ impl Session {
             || access::lacks_rights(self.version, servers.len(), &mut view)
         {
             return Err(Inconsistency::AccessControl);
+        }
+        if servers.len() > 1 && !access::can_have_several(&mut view) {
+            return Err(Inconsistency::NeedsAccessControl);
         }
         // What a Bootstrap-Delete has to take, and nothing can.
         let mut left = self.left.iter();

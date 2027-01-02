@@ -1,7 +1,7 @@
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 
-pub use lwm2m_core::bootstrap::Credentials;
+pub use lwm2m_core::bootstrap::{CertificateUsage, Credentials, HandshakeOptions, Matching};
 use lwm2m_core::{
     coap::{CoapOption, Packet, RequestType},
     data::{DataFormat, EncodeError, Node, Value},
@@ -128,12 +128,14 @@ impl Configuration {
             node(SECURITY, 5, secret_key.into()),
             node(SECURITY, 10, id.clone()),
         ];
+        let handshake = handshake(instance, &account.handshake);
         let server = [
             node(SERVER, 0, id),
             node(SERVER, 1, Value::Integer(account.lifetime.into())),
             node(SERVER, 6, account.store_notifications.into()),
             node(SERVER, 7, String::from("U").into()),
         ];
+        let security = security.into_iter().chain(handshake);
         self.write(Path::Instance(SECURITY, instance), security)
             .write(Path::Instance(SERVER, instance), server)
     }
@@ -159,6 +161,30 @@ impl Configuration {
             })
             .collect()
     }
+}
+
+/// The resources of the Security object that say how a server is checked. What is as the default is
+/// not written, as a client may not have them, and one of LwM2M 1.0 does not.
+fn handshake(instance: u16, options: &HandshakeOptions) -> impl Iterator<Item = Node> {
+    let node = |path, value| Node::new(path, value);
+    let resource = move |resource| Path::Resource(SECURITY, instance, resource);
+    let default = HandshakeOptions::default();
+    let matching = (options.matching != default.matching).then(|| {
+        let number = Value::Unsigned(options.matching.number());
+        node(resource(13), number)
+    });
+    let name = options.server_name.clone();
+    let name = name.map(|name| node(resource(14), name.into()));
+    let usage = (options.usage != default.usage).then(|| {
+        let number = Value::Unsigned(options.usage.number());
+        node(resource(15), number)
+    });
+    let suites = (0..).zip(options.cipher_suites.clone());
+    let suites = suites.map(move |(id, suite)| {
+        let path = Path::ResourceInstance(SECURITY, instance, 16, id);
+        node(path, Value::Unsigned(suite.into()))
+    });
+    matching.into_iter().chain(name).chain(usage).chain(suites)
 }
 
 impl Part {
@@ -298,6 +324,9 @@ pub struct Account {
     pub uri: String,
     /// How the client and the server prove who they are.
     pub credentials: Credentials,
+    /// How the client checks the server, and what it offers. A client of LwM2M 1.0 does not have
+    /// this, and may skip it or refuse the account.
+    pub handshake: HandshakeOptions,
     /// For how long the client registers, in seconds.
     pub lifetime: u32,
     /// Whether the client keeps notifications for when it cannot reach the server (Notification
@@ -316,6 +345,7 @@ impl Account {
             short_server_id,
             uri: uri.into(),
             credentials,
+            handshake: HandshakeOptions::default(),
             lifetime: 86_400,
             store_notifications: true,
             instance: short_server_id,

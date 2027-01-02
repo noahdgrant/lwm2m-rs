@@ -15,17 +15,23 @@ The board gets its own address with DHCP.
 
 With `--features bootstrap`, `LWM2M_SERVER` is the address of a bootstrap server on port 5783, which gives the board one or two servers to register with. Those have to be at IPv4 addresses, not names, and without a key. A bootstrap server that gives the board more of them is told that it cannot have that. The green LED is on while the board is registered with any. The board keeps its servers in memory only, and asks again after each reset.
 
+With `--features dtls` the server is reached over DTLS on port 5684, or the bootstrap server on 5784, with the pre-shared key that is there when this is built: `LWM2M_IDENTITY`, and `LWM2M_KEY` in hex. Without them they are `my-device` and `000102030405060708090a0b0c0d0e0f`, which everyone knows, so that is for a test only. The identity is the endpoint name of the board too, as a server compares the two. A product has a key of its own in each device. The servers that a bootstrap server gives the board can then have keys too.
+
 ## Size
 
 What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 376 KiB | 86 KiB |
-| With bootstrap and two servers (`--features bootstrap`) | 465 KiB | 161 KiB |
+| With the client | 437 KiB | 86 KiB |
+| With bootstrap and two servers (`--features bootstrap`) | 604 KiB | 161 KiB |
+| With the client and DTLS (`--features dtls`) | 529 KiB | 102 KiB |
+| With bootstrap, two servers and DTLS (`--features bootstrap,dtls`) | 701 KiB | 185 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
-Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 128 KiB, and 16 KiB for three sockets. The rest of the board's 192 KiB is for the stack: 32 KiB with bootstrap.
+Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 128 KiB, and 16 KiB for three sockets. With DTLS the heap of the client is 80 KiB, and that of bootstrap 152 KiB: [below](#with-dtls) is why.
+
+The stack is not in these 192 KiB of RAM. It has the 64 KiB of the CCM to itself, which only the processor gets to, and no DMA. Next to a heap of 152 KiB there would be some 7 KiB for it, and it takes 17 KiB. That is set in `.cargo/config.toml`. Like the rest of this example it is built, and has not run on the board.
 
 The client takes less of the heap than that. Measured with the objects of this example in an emulated Cortex-M4F, with another program that has both ends of the network in it:
 
@@ -86,3 +92,28 @@ The last one is the worst that was found, not a bound. A program filled the acco
 What `default_bootstrap_config` limits is what makes the difference. The accounts, and what a bootstrap server has written before it is done, may each take 4 KiB, where each value and each instance counts and not only its text. A Bootstrap-Read is refused when its answer has more than 64 values or 2 KiB of text. With only the text counted, 15 bootstraps with small accounts and a few reads used up a heap of 64 KiB.
 
 The stack was at most 8.3 KiB deeper than that of the task that runs the client, without a bootstrap. An `Endpoint` that three such servers did their worst to took at most 10.5 KiB. Interrupts, and objects with many resources, take more.
+
+## With DTLS
+
+This was measured in an emulated Cortex-M4F too, with a program that runs `lwm2m-embassy` on Embassy with the objects of this example. Its IP packets went to the servers of this repository on the computer. "Once registered" is with one observation. The stack is all of it, with that of the program and the interrupts.
+
+| | Heap | Heap with DTLS | Stack | Stack with DTLS |
+|---|---|---|---|---|
+| `Client`, once registered | 5.2 KiB | 8.8 KiB | 7.5 KiB | 11.1 KiB |
+| `Endpoint`, once registered with one server, and the bootstrap is over | 7.9 KiB | 11.9 KiB | 12.6 KiB | 16.9 KiB |
+| `Endpoint`, the most until then | 10.4 KiB | 17.7 KiB | | |
+
+So each session takes some 4 KiB of the heap, and 4.5 KiB once it has carried large datagrams. During a bootstrap there are two for a while. Forged datagrams make it take more: after 20,000 of them, which did not end the session, it kept 7.1 KiB, and had 9.7 KiB at most.
+
+A handshake takes more while someone forges datagrams of the server, as nothing in it can be checked yet. The most that was found is 15.2 KiB for the session alone, in 1,500 courses with several records in a datagram, parts of messages of any length, and datagrams before and between the genuine ones. With all else that the client then has, count some 17.5 KiB. Longer courses did not take more. The client's heap has 80 KiB for that: what a server that means harm made it hold without DTLS, 43 KiB, and this.
+
+With bootstrap and two servers all three can mean harm at the same time, once they have their keys. The program of the table above did that again, with a true session for each:
+
+| | Heap |
+|---|---|
+| The most in 100 courses without DTLS | 97.9 KiB |
+| The most in 100 courses with DTLS | 121.1 KiB |
+
+**A heap of 128 KiB is not enough for that.** It ran out in course 31, with 113 KiB in use, as it is in pieces before it is full. One of 144 KiB was enough for the 100. The example has 152 KiB, which was enough for 250 courses, with the same 121.1 KiB at most. In these courses nobody forged datagrams during a handshake, which comes on top. None of this is a guarantee.
+
+This board has room for that, with the stack in the CCM, so it keeps its two servers and its limits. A chip that has not should have one server besides the bootstrap server, or lower limits: the tables above say what each saves without DTLS.

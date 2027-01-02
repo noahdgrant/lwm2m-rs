@@ -600,13 +600,8 @@ impl World {
                 packet.add_option(CoapOption::Block2, vec![0b1110]);
             }
             if matches!(kind, Kind::Unusable | Kind::UnusableLast) {
-                if confirmable {
-                    // More than the server takes.
-                    packet.add_option(CoapOption::Size2, vec![1, 0x11, 0x70]);
-                } else {
-                    // Less than the option for blocks says.
-                    packet.payload.truncate(BLOCK / 2);
-                }
+                // Less than the option for blocks says.
+                packet.payload.truncate(BLOCK / 2);
             }
         }
         packet.header.message_id = self.message_id;

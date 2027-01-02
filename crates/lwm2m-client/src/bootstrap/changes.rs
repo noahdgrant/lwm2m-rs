@@ -19,8 +19,8 @@ use crate::object::{Objects, Values};
 pub enum Change {
     /// It is not there any more.
     Delete,
-    /// It has these values and no others, whether it was there or not. What a bootstrap server
-    /// cannot write ([`Resource::fixed`](crate::Resource::fixed)) is for the object to set.
+    /// It has these values and no others, whether it was there or not. What only the
+    /// device can say ([`Resource::fixed`](crate::Resource::fixed)) is not among them, and stays as it is.
     Replace(Values),
     /// It was there, and gets these values. Its other resources stay as they are.
     Update(Values),
@@ -211,7 +211,7 @@ impl Changes {
         self.opens = opens;
     }
 
-    pub(super) fn get(&self, object: u16, instance: u16) -> Option<&Change> {
+    pub(crate) fn get(&self, object: u16, instance: u16) -> Option<&Change> {
         self.of.get(&object)?.get(&instance)
     }
 

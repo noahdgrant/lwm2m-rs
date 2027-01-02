@@ -16,20 +16,22 @@ use lwm2m_core::{
     data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
     exchange::{self, SendError},
     fresh::Fresh,
-    links::{ObjectId, ObjectLinks},
+    links::{self, ObjectId, ObjectLinks},
     observe::{self, Action},
     path::Path,
     random::Random,
     registration::{ParameterError, REGISTER_PATH, Register, Update},
+    status::StatusCode,
 };
 
 use crate::{
-    Access, Answer, ObservationEnd, ObservationId, Observe, Refusal, Registration, RegistrationId,
-    Request, RequestError, RequestId,
+    Access, Answer, Content, ObservationEnd, ObservationId, Observe, Refusal, Registration,
+    RegistrationId, Request, RequestError, RequestId,
     observation::{Observation, Observations},
     pending::{Pending, Requests, Stage},
-    registry::Registry,
-    request::succeeded,
+    probed::{FindIdentity, FindMaxMessage, Probed, with_max_message},
+    registry::{Protocols, Registry},
+    request::{Expected, succeeded},
     well_known_type,
 };
 
@@ -67,7 +69,8 @@ pub struct Config {
     /// transmissions of an Update can take. The client of this project leaves that time by itself.
     pub grace: Duration,
     /// How many clients can be registered. Past it a new one is answered 5.03, and those that
-    /// are registered stay.
+    /// are registered stay. As many that do not respond are remembered over their sessions
+    /// ([`Server::set_identity`]).
     pub max_registrations: usize,
     /// How many addresses with no registration are remembered, at least 1. When a new address
     /// comes past it, the one that was sent nothing for longest is forgotten. Until then there may be
@@ -279,6 +282,8 @@ pub enum Event<A> {
 /// What is known of an address.
 struct Peer {
     transfers: Transfers,
+    /// What it has proved to be: see [`Server::set_identity`].
+    identity: Option<Vec<u8>>,
     /// The Echo values that were sent there.
     fresh: Fresh,
     /// The registrations that have this address. The last is the one that was made or updated
@@ -536,6 +541,9 @@ pub struct Server<A, R, P> {
     /// [`Config::max_observations`] at most.
     stopped: BTreeMap<RegistrationId, VecDeque<(Vec<u8>, blockwise::Observation)>>,
     model: Box<dyn Fn(u16, u16) -> Option<ValueType> + Send + Sync>,
+    identity: FindIdentity<A>,
+    max_message: FindMaxMessage<A>,
+    probed: Probed,
     /// The peers that may have something to send.
     ready: VecDeque<A>,
     events: VecDeque<Event<A>>,
@@ -560,6 +568,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             observations: Observations::default(),
             stopped: BTreeMap::new(),
             model: Box::new(well_known_type),
+            identity: Box::new(|_| None),
+            max_message: Box::new(|_| None),
+            probed: Probed::default(),
             ready: VecDeque::new(),
             events: VecDeque::new(),
         }
@@ -573,6 +584,36 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         model: impl Fn(u16, u16) -> Option<ValueType> + Send + Sync + 'static,
     ) {
         self.model = Box::new(model);
+    }
+
+    /// Sets what gives who the peer at an address has proved to be, in bytes, so that it is the same in
+    /// each session of a peer and of no other. Over a secure transport set it: a peer that acknowledges
+    /// requests and never responds may be sent no more than
+    /// [`probing_rate`](lwm2m_core::exchange::Params::probing_rate) (RFC 7252, section 4.7), and with it
+    /// what was sent in the last session still counts in the next. Give nothing that a peer only
+    /// claims, such as its address or its name, as then anyone could slow down another. By default no
+    /// address has one, and each counts by itself.
+    ///
+    /// Up to [`Config::max_registrations`] peers are remembered so, each until that is over. Past it the
+    /// one goes that would be over first. There is one for each identity, so a few peers cannot push
+    /// out the others.
+    pub fn set_identity(
+        &mut self,
+        identity: impl Fn(&A) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) {
+        self.identity = Box::new(identity);
+    }
+
+    /// Sets what gives the most bytes of a message that the peer at an address can take, if that is known,
+    /// such as where its DTLS session has small records (RFC 6066, section 4, and
+    /// [`MaxFragmentLength::bytes`](lwm2m_core::dtls::MaxFragmentLength::bytes)). The blocks are then as
+    /// small as that takes: see [`limit_messages`](blockwise::Params::limit_messages). By default nothing
+    /// is known of any.
+    pub fn set_max_message(
+        &mut self,
+        max_message: impl Fn(&A) -> Option<usize> + Send + Sync + 'static,
+    ) {
+        self.max_message = Box::new(max_message);
     }
 
     /// All registrations, in no particular order.
@@ -763,7 +804,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     _ => usize::MAX,
                 })
             };
+            self.probed
+                .apply(peer.identity.as_ref(), &mut peer.transfers);
             let answers = peer.transfers.receive_as(datagram, now, admit, body);
+            let limit = self.config.max_registrations;
+            (self.probed).note(peer.identity.as_ref(), &peer.transfers, now, limit);
             // Before the message is handled, which can end the observation.
             let current = peer.current();
             // Nobody answers an acknowledgement, so the device counts from when it sent that. It
@@ -828,6 +873,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Does what is due.
     pub fn handle_timeout(&mut self, now: Duration) {
         self.expire(now);
+        self.probed.forget_until(now);
         while let Some(address) = take_due(&mut self.transfer_timers, now) {
             if let Some(peer) = self.peers.get_mut(&address) {
                 peer.timer = None;
@@ -853,7 +899,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             if let Some(peer) = self.peers.get_mut(&address) {
                 // The next registration from there would ask more of a device that does not respond.
                 let until = peer.transfers.probing().until();
-                if until > now {
+                if until > now && peer.identity.is_none() {
                     peer.forget_at = Some(until);
                     self.forgetting.insert((until, address));
                     continue;
@@ -872,6 +918,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             self.requests.next_expiry(),
             first(&self.transfer_timers),
             first(&self.forgetting),
+            self.probed.next_end(),
         ]
         .into_iter()
         .flatten()
@@ -885,7 +932,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 continue;
             };
             peer.ready = false;
-            if let Some(datagram) = peer.transfers.poll_transmit(now) {
+            self.probed
+                .apply(peer.identity.as_ref(), &mut peer.transfers);
+            let datagram = peer.transfers.poll_transmit(now);
+            let limit = self.config.max_registrations;
+            (self.probed).note(peer.identity.as_ref(), &peer.transfers, now, limit);
+            if let Some(datagram) = datagram {
                 peer.note_sent(&datagram, &self.config.transfers.exchange, now);
                 if let Some(device) = peer.current() {
                     let transfers = &peer.transfers;
@@ -916,8 +968,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.random.fill(&mut seed);
         let forget_at = self.forget_at(now);
         self.forgetting.insert((forget_at, address.clone()));
+        let transfers = with_max_message(self.config.transfers, (self.max_message)(&address));
         let peer = Peer {
-            transfers: Transfers::new(self.config.transfers, u32::from_ne_bytes(seed)),
+            transfers: Transfers::new(transfers, u32::from_ne_bytes(seed)),
+            identity: (self.identity)(&address),
             fresh: Fresh::new(self.config.fresh_within),
             registrations: Vec::new(),
             superseded: 0,
@@ -1109,6 +1163,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let result = observation
             .expected
             .read(notification, now, options, &self.model);
+        if let Some(protocols) = protocols(observation.expected, &result) {
+            let device = observation.device;
+            self.registry.set_protocols(&device, protocols);
+        }
         let reason = if let Err(RequestError::Refused {
             code,
             diagnostic,
@@ -1191,6 +1249,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let goes_on = succeeded(&response) && observe::sequence(&response).is_some();
             let options = self.config.decode_options(registration);
             let result = (pending.expected).read(response, now, options, &self.model);
+            if let Some(protocols) = protocols(pending.expected, &result) {
+                let device = pending.device;
+                self.registry.set_protocols(&device, protocols);
+            }
             if observes {
                 self.handle_observed(address, ObservationId(id), goes_on, result);
             } else {
@@ -1206,6 +1268,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// section 6.5). When it never is, it counts until it has ended here, and for as long as one that
     /// was not acknowledged does (RFC 7252, section 4.7).
     fn send_waiting(&mut self, address: &A) {
+        if let Some(peer) = self.peers.get_mut(address) {
+            self.probed
+                .apply(peer.identity.as_ref(), &mut peer.transfers);
+        }
         let limit = self.config.transfers.exchange.nstart.max(1);
         while let Some(peer) = self.peers.get_mut(address)
             && let Some(device) = peer.current()
@@ -1344,6 +1410,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     /// The response to a request.
     fn handle_request(&mut self, from: &A, request: &Packet, now: Duration) -> Packet {
+        // Where a device registers and sends data is no secret: it is the same in each server of LwM2M.
+        let links = || format!("</{REGISTER_PATH}>,</{DATA_PATH}>");
+        if let Some(response) = links::well_known(request, links) {
+            return response;
+        }
         let path = request.get_option(CoapOption::UriPath);
         let path: Vec<&[u8]> = path.into_iter().flatten().map(Vec::as_slice).collect();
         let result = match (path.as_slice(), request.header.code) {
@@ -1419,6 +1490,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             parameters,
             objects,
             left_out,
+            protocols: None,
         });
         self.attach(from, id);
         let left = replaced.as_ref().map(|replaced| replaced.address.clone());
@@ -1587,6 +1659,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
         let id = registration.id;
         if !is_all_ignored {
+            if let Some(protocols) = Protocols::said(&nodes) {
+                self.registry.set_protocols(&id, protocols);
+            }
             self.events.push_back(Event::Sent { id, nodes });
         }
         self.heard(&id, now, now);
@@ -1902,6 +1977,24 @@ fn not_observed<A>(id: ObservationId, again: bool, error: RequestError) -> Event
     }
     let result = Err(error);
     Event::Observed { id, result }
+}
+
+/// What an answer says of how the device can fetch a firmware package, if it is to a request for all of
+/// that.
+fn protocols(expected: Expected, answer: &Result<Answer, RequestError>) -> Option<Protocols> {
+    let Expected::Nodes(_, _, Some(path)) = expected else {
+        return None;
+    };
+    match answer {
+        Ok(Answer {
+            content: Content::Nodes(nodes),
+            ..
+        }) => Protocols::answered(path, nodes),
+        Err(RequestError::Refused { code, .. }) if *code == StatusCode::NOT_FOUND => {
+            Protocols::not_found(path)
+        }
+        _ => None,
+    }
 }
 
 /// Whether this is a method that something here has.
@@ -2329,6 +2422,20 @@ mod tests {
         }
     }
 
+    /// RFC 6690, section 4.
+    #[test]
+    fn the_paths_of_the_server_are_found_at_the_well_known_one() {
+        let mut server = server();
+        let links = request(CON, 1, "/.well-known/core", "");
+        let answer = exchange(&mut server, HOME, &links, START);
+        assert_eq!(answer.header.get_code(), "2.05");
+        assert_eq!(answer.payload, b"</rd>,</dp>");
+        let format = answer.get_content_format();
+        assert_eq!(format, Some(ContentFormat::ApplicationLinkFormat));
+        let post = request(CON, 2, "/.well-known/core", "");
+        assert_eq!(code(&mut server, HOME, &post, START), "4.05");
+    }
+
     #[test]
     fn a_request_that_is_not_understood_is_refused() {
         let mut server = server();
@@ -2557,6 +2664,18 @@ mod tests {
         assert!(matches!(events(&mut server)[..], [Event::Expired(_)]));
         let request = update(&id, "", "");
         assert_eq!(code(&mut server, HOME, &request, end), "4.04");
+    }
+
+    #[test]
+    fn an_update_begins_the_lifetime_anew() {
+        let mut server = server();
+        let id = register(&mut server, HOME, "dev", 20);
+        let updated = START + seconds(15);
+        let request = update(&id, "", "");
+        assert_eq!(code(&mut server, HOME, &request, updated), "2.04");
+        server.handle_timeout(START + seconds(21));
+        assert_eq!(server.registrations().len(), 1);
+        assert_eq!(server.poll_timeout(), Some(updated + seconds(20)));
     }
 
     #[test]
@@ -2968,26 +3087,35 @@ mod tests {
     fn a_client_sends_bodies_in_blocks_up_to_a_limit() {
         let mut server = server();
         let register = |endpoint| register_request(endpoint, 60);
-        let send = || request(CON, POST, "/dp", "x");
-        // Of the last, the server has one body more than it takes at a time.
-        for (mut block, size, expected, max) in [
-            (register("a"), 4097, "4.13", Some(4096)),
-            (register("b"), 4096, "2.31", None),
-            (send(), 16 * 1024 + 1, "4.13", Some(16 * 1024)),
-            (send(), 16 * 1024, "2.31", None),
-            (register("c"), 100, "2.31", None),
-            (register("d"), 100, "2.31", None),
-            (register("e"), 100, "4.13", None),
-        ] {
-            block.payload = vec![b' '; 64];
-            // The first of 64 bytes, and more follow.
-            block.add_option(CoapOption::Block1, vec![0b1010]);
-            let size = u32::try_from(size).unwrap().to_be_bytes().to_vec();
-            block.add_option(CoapOption::Size1, size);
+        let mut ask = |mut block: Packet, number: u16| {
+            block.payload = vec![b' '; 1024];
+            // More follow.
+            let option = (number << 4 | 0b1110).to_be_bytes().to_vec();
+            block.add_option(CoapOption::Block1, option);
+            // It says how much it has in all, which is no matter (RFC 7959, section 4).
+            block.add_option(CoapOption::Size1, vec![1, 0, 0]);
             let answer = exchange(&mut server, HOME, &block, START);
-            assert_eq!(answer.header.get_code(), expected);
-            assert_eq!(max_size(&answer), max);
+            (answer.header.get_code(), max_size(&answer))
+        };
+        let goes_on = ("2.31".to_owned(), None);
+        for (path, max) in [("/rd", 4), ("/dp", 16)] {
+            for number in 0..=max {
+                let block = match path {
+                    "/rd" => register("a"),
+                    _ => request(CON, POST, path, "x"),
+                };
+                let expected = match number < max {
+                    true => goes_on.clone(),
+                    false => ("4.13".to_owned(), Some(usize::from(max) * 1024)),
+                };
+                assert_eq!(ask(block, number), expected, "{path} {number}");
+            }
         }
+        // One body more than it takes at a time. One that needs no blocks is taken.
+        for endpoint in ["a", "b", "c", "d"] {
+            assert_eq!(ask(register(endpoint), 0), goes_on);
+        }
+        assert_eq!(ask(register("e"), 0), ("4.13".to_owned(), Some(1024)));
     }
 
     #[test]

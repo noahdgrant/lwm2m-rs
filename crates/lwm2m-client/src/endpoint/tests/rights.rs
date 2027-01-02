@@ -149,7 +149,12 @@ impl World {
         Self::shared_with(Config::default().protected(), servers, parts, rights)
     }
 
-    fn shared_with(mut config: Config, servers: &[u16], parts: &[u16], rights: &[Rights]) -> Self {
+    fn shared_with(config: Config, servers: &[u16], parts: &[u16], rights: &[Rights]) -> Self {
+        Self::to_share(config, servers, parts, rights).start()
+    }
+
+    /// The same before it is started.
+    fn to_share(mut config: Config, servers: &[u16], parts: &[u16], rights: &[Rights]) -> Self {
         // For the writes that are to be too large.
         config.bootstrap.max_values = MAX_VALUES;
         config.bootstrap.transfers.max_request_body = 1000;
@@ -163,7 +168,7 @@ impl World {
             world.objects.5.put(rights.clone());
         }
         world.objects.6.instances = parts.iter().copied().collect();
-        world.start()
+        world
     }
 
     /// Has the application bootstrap, and the server accept that.
@@ -172,6 +177,12 @@ impl World {
             .bootstrap(&mut self.objects, self.now)
             .unwrap();
         self.settle();
+    }
+
+    /// How many connections the device has made without anything to send since this was called last.
+    fn connects_since(&mut self) -> usize {
+        let log = self.log();
+        log.iter().filter(|what| what.ends_with("connect")).count()
     }
 
     /// What a server gets for a request, if there is an answer.
@@ -331,12 +342,16 @@ fn a_part_that_is_made_during_a_bootstrap_does_not_close_a_device_that_it_opens(
 
 /// Server 1 may make parts, and owns part 0 and its account.
 fn held(config: Config) -> World {
+    to_hold(config).start()
+}
+
+fn to_hold(config: Config) -> World {
     let rights = [
         Rights::new(PARTS, 0, 1).grant(1, ALL),
         Rights::new(1, 1, 1),
         Rights::to_create(PARTS).grant(1, AccessRights::CREATE),
     ];
-    World::shared_with(config, &[1, 2], &[0], &rights)
+    World::to_share(config, &[1, 2], &[0], &rights)
 }
 
 /// What server 1 asks that has to wait while a bootstrap goes on.
@@ -637,7 +652,18 @@ fn a_first_change_waits_for_all_that_one_server_has_asked() {
 /// object is at a part.
 fn listening_and_busy(mut config: Config) -> World {
     config.listen = true;
-    let mut world = held(config);
+    busy(held(config))
+}
+
+/// The same with a bootstrap server over DTLS.
+fn listening_and_busy_over_dtls() -> World {
+    let mut world = to_hold(super::listening());
+    let account = world.objects.0.accounts.get_mut(&0).unwrap();
+    account.uri = "coaps://server-0.example.com".to_string();
+    busy(world.start())
+}
+
+fn busy(mut world: World) -> World {
     world.objects.6.is_slow = true;
     assert_eq!(world.creates(1, 5), None);
     world.asked_by = world.bootstrap_peer();
@@ -702,6 +728,53 @@ fn a_first_change_that_waits_is_answered_when_the_device_bootstraps_by_itself() 
     assert_eq!(world.code_since(&deleted), Some(ResponseType::Deleted));
     world.finishes();
     assert_eq!(world.rights_to(5), [Rights::new(PARTS, 5, 1)]);
+}
+
+#[test]
+fn a_first_change_that_waits_keeps_its_dtls_session() {
+    let mut world = listening_and_busy_over_dtls();
+    let first = world.first_change(RequestType::Delete, "/2");
+    world.log();
+    world.run(1);
+    assert_eq!(world.connects_since(), 0);
+    world.does(0);
+    assert_eq!(world.code_since(&first), Some(ResponseType::Deleted));
+    world.finishes();
+    // The next bootstrap needs a session of its own.
+    world.run(1);
+    assert_eq!(world.connects_since(), 1);
+}
+
+#[test]
+fn a_first_change_that_waited_and_is_refused_uses_up_its_dtls_session() {
+    let mut world = listening_and_busy_over_dtls();
+    // Nothing more comes from the server then, as it does not acknowledge the answer.
+    let mut first = world.request(RequestType::Put, "/0/2/0/0/0");
+    first.header.set_type(MessageType::NonConfirmable);
+    assert_eq!(world.result_of(world.asked_by.unwrap(), &first), None);
+    world.log();
+    world.does(0);
+    let refused = world.code_since(&first);
+    assert!(refused.is_some_and(|code| code.is_error()), "{refused:?}");
+    assert!(!world.endpoint.is_bootstrapping());
+    assert_eq!(world.connects_since(), 0);
+    world.run(1);
+    assert_eq!(world.connects_since(), 1);
+}
+
+#[test]
+fn a_device_that_bootstraps_by_itself_takes_a_new_dtls_session_for_it() {
+    let mut world = listening_and_busy_over_dtls();
+    let peer = world.asked_by;
+    world.first_change(RequestType::Delete, "/2");
+    world.log.clear();
+    world.begin();
+    assert_eq!(world.bootstraps().len(), 1);
+    assert!(world.bootstrap_peer().is_some_and(|new| Some(new) != peer));
+    let deleted = world.first_change(RequestType::Delete, "/0/2");
+    world.does(0);
+    assert_eq!(world.code_since(&deleted), Some(ResponseType::Deleted));
+    world.finishes();
 }
 
 #[test]
@@ -1816,4 +1889,45 @@ impl Happened {
         self.network_alone += other.network_alone;
         self.part_written += other.part_written;
     }
+}
+
+#[test]
+fn a_connection_on_which_a_first_change_waits_is_still_one_that_listens() {
+    for mut world in [
+        listening_and_busy(Config::default()),
+        listening_and_busy_over_dtls(),
+    ] {
+        world.first_change(RequestType::Delete, "/2");
+        assert!(world.endpoint.is_listening(world.asked_by.unwrap()));
+    }
+}
+
+#[test]
+fn a_first_change_that_waited_too_long_and_is_refused_uses_up_its_dtls_session() {
+    let mut world = listening_and_busy_over_dtls();
+    let mut first = world.request(RequestType::Put, "/0/2/0/0/0");
+    first.header.set_type(MessageType::NonConfirmable);
+    assert_eq!(world.result_of(world.asked_by.unwrap(), &first), None);
+    world.log();
+    // The object never answers.
+    world.run(10);
+    let refused = world.code_since(&first);
+    assert!(refused.is_some_and(|code| code.is_error()), "{refused:?}");
+    assert!(!world.endpoint.is_bootstrapping());
+    assert_eq!(world.connects_since(), 1);
+}
+
+#[test]
+fn a_first_change_that_waits_right_after_a_bootstrap_keeps_its_dtls_session() {
+    let mut world = listening_and_busy_over_dtls();
+    world.does(0);
+    world.begin();
+    world.asked_by = world.bootstrap_peer();
+    world.finishes();
+    assert_eq!(world.creates(1, 6), None);
+    // While the last answer may still have to be sent again.
+    let first = world.first_change(RequestType::Delete, "/2");
+    world.run(1);
+    world.does(0);
+    assert_eq!(world.code_since(&first), Some(ResponseType::Deleted));
 }

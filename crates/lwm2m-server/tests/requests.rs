@@ -619,6 +619,7 @@ fn a_write_is_in_a_format_the_device_has() {
 fn what_cannot_be_sent_is_refused_at_once() {
     let (mut server, mut device, id) = registered(Config::default());
     let nodes = [text(MANUFACTURER, "x")];
+    let links = Node::new(MANUFACTURER, Value::CoreLink("</3/0>, </1/0>".into()));
     let instance = Path::ResourceInstance(3, 0, 7, 0);
     let mut threshold = AttributeChanges::default();
     threshold.step = Change::Set(1.0);
@@ -654,6 +655,11 @@ fn what_cannot_be_sent_is_refused_at_once() {
         (
             Request::write(DEVICE, nodes.clone()).with_format(DataFormat::Text),
             RequestError::Encode(EncodeError::Path(MANUFACTURER)),
+        ),
+        // The grammar of RFC 6690, section 2, has no space after a comma.
+        (
+            Request::write(DEVICE, [links]),
+            RequestError::Encode(EncodeError::Value(MANUFACTURER)),
         ),
         (
             Request::create_unnumbered(3, nodes).with_format(DataFormat::SenmlJson),
@@ -1623,4 +1629,222 @@ fn a_request_waits_for_one_that_nobody_acknowledged_and_that_time_does_not_count
         device.respond(&mut server, &asked, content(0, "1"), later);
         assert_eq!(ended(&mut server).0, second);
     }
+}
+
+/// Who a peer has proved to be in these tests, where each tenth address is another session of it.
+fn identity(address: &Address) -> Option<Vec<u8>> {
+    Some(vec![u8::try_from(address % 10).unwrap()])
+}
+
+/// What a device gets in an hour, in bytes, that acknowledges each Write and responds to none. It has
+/// a new session each minute.
+fn bytes_over_sessions(mut server: TestServer) -> usize {
+    let mut bytes = 0;
+    for second in 0..3600 {
+        let now = START + seconds(second);
+        server.handle_timeout(now);
+        events(&mut server);
+        let mut device = Device::new(u16::try_from(second / 60 * 10 + 1).unwrap());
+        if second % 60 == 0 {
+            device.ask(
+                &mut server,
+                RequestType::Post,
+                &format!("/rd?{V1_1}"),
+                OBJECTS,
+                now,
+            );
+            let id = server.by_endpoint("dev").unwrap().id;
+            let value = text(MANUFACTURER, &"a".repeat(900));
+            let write = Request::write(MANUFACTURER, vec![value]);
+            // It is refused when enough of them wait.
+            let _ = server.send(&id, &write, now);
+        }
+        while let Some((to, datagram)) = server.poll_transmit(now) {
+            let packet = Packet::from_bytes(&datagram).unwrap();
+            if matches!(packet.header.code, MessageClass::Request(_)) {
+                bytes += datagram.len();
+                let [high, low] = packet.header.message_id.to_be_bytes();
+                server.receive(to, &[0x60, 0, high, low], now);
+            }
+        }
+    }
+    bytes
+}
+
+#[test]
+fn a_device_that_does_not_respond_gets_a_byte_a_second_over_all_its_sessions() {
+    // RFC 7252, section 4.7. What is outstanding ends with the session (section 9.1.1), but not that.
+    let mut server = server_with(Config::default());
+    server.set_identity(identity);
+    let bytes = bytes_over_sessions(server);
+    assert!(bytes > 900 && bytes <= 3600 + 247 + 950, "{bytes}");
+    // Without an identity each session is a device of its own.
+    let bytes = bytes_over_sessions(server_with(Config::default()));
+    assert!(bytes > 50_000, "{bytes}");
+}
+
+/// Registers in a session, and has the server send a Write of this size. Gives whether it goes out, and
+/// then only acknowledges it.
+fn is_sent(server: &mut TestServer, address: Address, size: usize, now: Duration) -> bool {
+    let name = format!("dev{}", address % 10);
+    let mut device = Device::new(address);
+    let uri = format!("/rd?ep={name}&lt=600&lwm2m=1.1");
+    device.ask(server, RequestType::Post, &uri, OBJECTS, now);
+    let id = server.by_endpoint(&name).unwrap().id;
+    let write = Request::write(MANUFACTURER, vec![text(MANUFACTURER, &"a".repeat(size))]);
+    server.send(&id, &write, now).unwrap();
+    let Some((to, datagram)) = server.poll_transmit(now) else {
+        return false;
+    };
+    assert_eq!(to, address);
+    server.receive(to, &[0x60, 0, datagram[2], datagram[3]], now);
+    true
+}
+
+#[test]
+fn a_device_that_does_not_respond_slows_down_no_other_and_is_forgotten_in_time() {
+    let mut server = server_with(Config::default());
+    server.set_identity(identity);
+    assert!(is_sent(&mut server, 1, 900, START));
+    assert!(!is_sent(&mut server, 11, 900, START));
+    assert!(is_sent(&mut server, 2, 900, START));
+    // A response in a new session ends it.
+    let mut device = Device::new(21);
+    let uri = "/rd?ep=dev1&lt=600&lwm2m=1.1";
+    device.ask(&mut server, RequestType::Post, uri, OBJECTS, START);
+    let mut answer = response(ResponseType::Content);
+    answer.header.set_type(MessageType::NonConfirmable);
+    server.receive(21, &answer.to_bytes().unwrap(), START);
+    assert!(is_sent(&mut server, 31, 900, START));
+    // Nothing is left of any of them in the end.
+    let mut last = START;
+    while let Some(at) = server.poll_timeout() {
+        server.handle_timeout(at);
+        events(&mut server);
+        last = at;
+    }
+    assert!(is_sent(&mut server, 41, 900, last));
+}
+
+#[test]
+fn past_the_limit_the_device_goes_that_would_be_forgotten_first() {
+    let mut config = Config::default();
+    config.max_registrations = 2;
+    let mut server = server_with(config);
+    server.set_identity(identity);
+    let sent = |server: &mut TestServer, address, size| {
+        let sent = is_sent(server, address, size, START);
+        let name = format!("dev{}", address % 10);
+        let id = server.by_endpoint(&name).unwrap().id;
+        server.remove(&id, START);
+        sent
+    };
+    assert!(sent(&mut server, 1, 900));
+    assert!(sent(&mut server, 2, 300));
+    // However many sessions one has, it counts once.
+    for session in 1..9 {
+        assert!(!sent(&mut server, session * 10 + 2, 300));
+    }
+    assert!(sent(&mut server, 3, 400));
+    assert!(!sent(&mut server, 101, 1));
+    assert!(!sent(&mut server, 103, 1));
+    assert!(sent(&mut server, 102, 1));
+}
+
+/// LwM2M Core 1.1.1, appendix E.6.
+#[test]
+fn a_package_uri_has_no_protocol_that_the_device_is_known_not_to_have() {
+    const URI: Path = Path::Resource(5, 0, 1);
+    const SUPPORT: &str = "/5/0/8";
+    let (mut server, mut device, id) = registered(Config::default());
+    let write = |uri: &str| Request::write(URI, [text(URI, uri)]);
+    let is_sent = |server: &mut TestServer, device: &mut Device, request: &Request| {
+        let now = START;
+        let id = server.by_endpoint("dev").unwrap().id;
+        match server.send(&id, request, now) {
+            Ok(_) => {
+                let asked = device.asked(server, now);
+                device.respond(server, &asked, response(ResponseType::Changed), now);
+                events(server);
+                true
+            }
+            Err(error) => {
+                assert_eq!(error, RequestError::Protocol);
+                assert_eq!(server.poll_transmit(now), None);
+                false
+            }
+        }
+    };
+    // It has not said anything, or only of one.
+    assert!(is_sent(&mut server, &mut device, &write("https://a/b")));
+    for (read, answer, https, coap, other) in [
+        ("/5/0/8/0", r#"[{"n":"/5/0/8/0","v":0}]"#, true, true, true),
+        (SUPPORT, r#"[{"n":"/5/0/8/0","v":0}]"#, false, true, false),
+        (
+            "/5/0",
+            r#"[{"n":"/5/0/8/0","v":2},{"n":"/5/0/8/1","v":3}]"#,
+            true,
+            false,
+            false,
+        ),
+        // One that is not known is ignored, but is there.
+        (SUPPORT, r#"[{"n":"/5/0/8/0","v":9}]"#, false, false, true),
+        (SUPPORT, "[]", false, true, false),
+        (
+            "/3/0 /5/0/8",
+            r#"[{"n":"/5/0/8/0","v":3}]"#,
+            true,
+            false,
+            false,
+        ),
+        // Of a composite read too one instance alone does not say what the others are.
+        (
+            "/3/0 /5/0/8/0",
+            r#"[{"n":"/5/0/8/0","v":0}]"#,
+            true,
+            false,
+            false,
+        ),
+        ("/3/0 /5", r#"[{"n":"/5/0/3","v":0}]"#, false, true, false),
+        // An object without the instance says nothing of it.
+        (SUPPORT, r#"[{"n":"/5/0/8/0","v":3}]"#, true, false, false),
+        ("/5", "[]", true, false, false),
+        // CoAP "is the default setting", also when the device does not have the resource.
+        ("/5/0", r#"[{"n":"/5/0/3","v":0}]"#, false, true, false),
+        (SUPPORT, r#"[{"n":"/5/0/8/0","v":3}]"#, true, false, false),
+        ("/5/0", "4.04", true, false, false),
+        (SUPPORT, "4.04", false, true, false),
+    ] {
+        let paths: Vec<Path> = read.split(' ').map(|path| path.parse().unwrap()).collect();
+        let read = match paths[..] {
+            [path] => Request::read(path),
+            _ => Request::read_composite(paths),
+        };
+        server.send(&id, &read, START).unwrap();
+        let asked = device.asked(&mut server, START);
+        let response = match answer {
+            "4.04" => response(ResponseType::NotFound),
+            _ => content(110, answer),
+        };
+        device.respond(&mut server, &asked, response, START);
+        events(&mut server);
+        for (uri, expected) in [
+            ("HTTPS://a/b", https),
+            ("coap://a/b", coap),
+            ("ftp://a/b", other),
+            // The device is to say what is wrong with it, or to forget what it has.
+            ("nonsense", true),
+            ("", true),
+        ] {
+            let sent = is_sent(&mut server, &mut device, &write(uri));
+            assert_eq!(sent, expected, "{answer} {uri}");
+            let composite = Request::write_composite([text(URI, uri)]);
+            let sent = is_sent(&mut server, &mut device, &composite);
+            assert_eq!(sent, expected, "{answer} {uri}");
+        }
+    }
+    // It may have another firmware now.
+    device.register(&mut server, V1_1, OBJECTS);
+    events(&mut server);
+    assert!(is_sent(&mut server, &mut device, &write("https://a/b")));
 }

@@ -24,9 +24,11 @@
 //! - `calls` has a device with several accounts, whose caller does everything in any order and late.
 //!   No more requests may be outstanding to a server than the configuration says, and no old Register
 //!   may leave. In the end each server has a registration, as soon as none from before counts.
+//! - `directory` has certificates with constraints on directory names, which the library that
+//!   follows certificates checks. A model says which names an authority may sign for.
 //!
-//! In the five before that nothing may be due in the past once it was done, the memory in use has a
-//! limit, and whatever came before, everything ends and the next exchange works.
+//! In the five before the last two nothing may be due in the past once it was done, the memory in use has
+//! a limit, and whatever came before, everything ends and the next exchange works.
 //!
 //! It is plain Rust and not libFuzzer, which needs a nightly compiler and C++, and so could be
 //! neither in the workspace nor in a check that everybody runs. What that would add is to look for
@@ -41,6 +43,7 @@ mod calls;
 mod case;
 mod client;
 mod data;
+mod directory;
 mod endpoint;
 mod generate;
 mod link;
@@ -71,7 +74,7 @@ Usage: scripts/fuzz.sh [TARGET...] [--cases N | --minutes N] [--jobs N]
 
 Without TARGET it runs all of them. Without --cases and --minutes it runs what CI does.
 Targets: data, links, discover, attributes, arguments, registration, transfers, client, server,
-         bootstrap, endpoint, calls
+         bootstrap, endpoint, calls, directory
   --cases N    this many cases of each target, always the same ones
   --minutes N  as many cases as there is time for, other ones each time
   --jobs N     this many processes (default: one for each core)
@@ -107,6 +110,7 @@ const TARGETS: &[Target] = &[
     bootstrap::TARGET,
     endpoint::TARGET,
     calls::TARGET,
+    directory::TARGET,
 ];
 
 fn main() -> ExitCode {

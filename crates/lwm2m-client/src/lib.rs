@@ -65,9 +65,11 @@
 //! ```
 //!
 //! What each of several servers may do is up to the Access Control object, `objects::AccessControl`,
-//! with the feature `access-control`. Without it each may do everything, but for this: **a device of
-//! LwM2M 1.0 with several servers has to have instances of an Access Control object** (LwM2M 1.0.2,
-//! section 7.3.1.3). While there are none no server may do more than a Discover.
+//! with the feature `access-control`. **Without that object a device can have only one server**, the
+//! bootstrap server not counted (LwM2M Core 1.1.1, section 8). While it has no instances each may do
+//! everything, but for this: **a device of LwM2M 1.0 with several servers has to have instances of an
+//! Access Control object** (LwM2M 1.0.2, section 7.3.1.3). While there are none no server may do more
+//! than a Discover.
 //!
 //! It does no I/O and needs only `alloc`, as [`lwm2m_core`] does.
 //! [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) runs it on Tokio, and
@@ -86,15 +88,15 @@ mod dispatch;
 pub mod endpoint;
 #[cfg(feature = "firmware-update")]
 pub mod firmware;
-mod host;
 mod later;
 mod object;
 pub mod objects;
 mod observation;
+mod uri;
 
 pub use alert::needs_credentials;
 pub use client::{
-    Client, Config, Event, Failure, RegistrationError, Retry, SendValuesError, Sleep,
+    AccountState, Client, Config, Event, Failure, RegistrationError, Retry, SendValuesError, Sleep,
 };
 pub use later::{Answer, Request, Ticket};
 #[cfg(feature = "firmware-update")]
@@ -102,6 +104,7 @@ pub use object::Piece;
 pub use object::{
     CanWrite, Contents, Definition, Error, Object, Objects, Operations, Range, Resource, Values,
 };
+pub use uri::ServerUri;
 
 /// Compiles and runs the example in the README.
 #[cfg(doctest)]

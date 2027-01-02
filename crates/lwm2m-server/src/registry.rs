@@ -6,7 +6,9 @@ use alloc::{
 use core::{fmt, str::FromStr, time::Duration};
 
 use lwm2m_core::{
+    data::{Node, Value},
     links::{ObjectId, ObjectLinks},
+    path::Path,
     random::Random,
     registration::Register,
 };
@@ -106,6 +108,74 @@ pub struct Registration<A> {
     /// When a device in Queue Mode goes to sleep if it is not heard before. `None` when it sleeps,
     /// or is not in Queue Mode: [`is_asleep`](Self::is_asleep) says which.
     pub awake_until: Option<Duration>,
+    /// What the device has said since it registered that it can fetch a firmware package with.
+    pub(crate) protocols: Option<Protocols>,
+}
+
+/// The Firmware Update Protocol Support of a device (`/5/0/8`), a bit for each (LwM2M Core 1.1.1, table
+/// E.6-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Protocols(u8);
+
+impl Protocols {
+    const INSTANCE: Path = Path::Instance(5, 0);
+    const PATH: Path = Path::Resource(5, 0, 8);
+
+    /// What a device has that says nothing: CoAP "is the default setting".
+    const DEFAULT: Self = Self(1);
+
+    /// The scheme of each, by its number.
+    const SCHEMES: [&str; 6] = ["coap", "coaps", "http", "https", "coap+tcp", "coaps+tcp"];
+
+    /// For a number that is not one of those.
+    const OTHER: u8 = 1 << 7;
+
+    /// The one of these paths that the whole resource is at, if one is. That of an instance of it alone does
+    /// not say what the others are.
+    pub fn asked(paths: &[Path]) -> Option<Path> {
+        let mut paths = paths.iter().copied();
+        paths.find(|path| path.contains(&Self::PATH))
+    }
+
+    /// Those in the answer to a request for this path. One that leaves the resource out says that the device
+    /// does not have it, if it has the instance.
+    pub fn answered(path: Path, nodes: &[Node]) -> Option<Self> {
+        let is_in = |path: Path| nodes.iter().any(|node| path.contains(&node.path));
+        if is_in(Self::PATH) {
+            return Self::said(nodes);
+        }
+        (Self::INSTANCE.contains(&path) || is_in(Self::INSTANCE)).then_some(Self::DEFAULT)
+    }
+
+    /// Those when a request for this path is answered with 4.04.
+    pub fn not_found(path: Path) -> Option<Self> {
+        (path == Self::PATH).then_some(Self::DEFAULT)
+    }
+
+    /// Those in values that the device gives, if it gives the resource.
+    pub fn said(nodes: &[Node]) -> Option<Self> {
+        let bits = (nodes.iter())
+            .filter(|node| Self::PATH.contains(&node.path))
+            .map(|node| match node.value {
+                // With no instances it is what is there by default.
+                Value::Empty => Some(Self::DEFAULT.0),
+                Value::Integer(number @ 0..=5) => Some(1 << number),
+                Value::Integer(_) => Some(Self::OTHER),
+                _ => None,
+            });
+        bits.reduce(|all, bit| Some(all? | bit?))?.map(Self)
+    }
+
+    /// Whether the device may fetch this. Only one of a protocol that it is known not to have is not.
+    pub fn allow(self, uri: &str) -> bool {
+        let Some((scheme, _)) = uri.split_once(':') else {
+            return true;
+        };
+        let known = Self::SCHEMES
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(scheme));
+        self.0 & known.map_or(Self::OTHER, |number| 1 << number) != 0
+    }
 }
 
 impl<A> Registration<A> {
@@ -177,6 +247,12 @@ impl<A> Registry<A> {
             self.awake.remove(&(at, *id));
         }
         Some(registration)
+    }
+
+    pub fn set_protocols(&mut self, id: &RegistrationId, protocols: Protocols) {
+        if let Some(registration) = self.by_id.get_mut(id) {
+            registration.protocols = Some(protocols);
+        }
     }
 
     pub fn set_awake_until(&mut self, id: &RegistrationId, until: Option<Duration>) {

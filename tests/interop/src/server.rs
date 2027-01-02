@@ -4,11 +4,12 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use lwm2m_core::{
     coap::{CoapOption, ContentFormat, MessageClass, Packet, RequestType},
     registration::{REGISTER_PATH, Register},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpStream, UdpSocket},
@@ -32,8 +33,13 @@ pub struct LeshanServer {
 
 impl LeshanServer {
     /// Starts it, and waits until it is ready.
-    pub async fn start(_: &Network) -> Self {
-        let mut demo = Demo::start("server", &[]);
+    pub async fn start(network: &Network) -> Self {
+        Self::start_with(network, &[]).await
+    }
+
+    /// The same with the demo's options, such as those of its certificate.
+    pub async fn start_with(_: &Network, args: &[&str]) -> Self {
+        let mut demo = Demo::start("server", args);
         demo.wait_for_log("Web server started").await;
         let events = events(WEB_PORT).await.expect("the server has events");
         let mut server = Self { demo, events };
@@ -94,6 +100,29 @@ impl LeshanServer {
         }
     }
 
+    /// Its raw public key, a SubjectPublicKeyInfo in DER: that of the certificate that is in the
+    /// demo. With keys as options and no certificate this version does not start.
+    pub async fn public_key(&self) -> Vec<u8> {
+        base64(&self.security().await["certificate"]["pubkey"]["b64Der"])
+    }
+
+    /// Its certificate in DER, which is in the demo too: it is signed by its own key, is also that
+    /// of an authority, and has the Common Name `localhost`.
+    pub async fn certificate(&self) -> Vec<u8> {
+        base64(&self.security().await["certificate"]["b64Der"])
+    }
+
+    async fn security(&self) -> Value {
+        let (status, answer) = self.request("GET", "/api/server/security", None).await;
+        assert_eq!(status, 200, "{answer}");
+        answer
+    }
+
+    /// Sets how a client proves over DTLS who it is, as the demo's REST API has it.
+    pub async fn set_credentials(&self, endpoint: &str, credentials: &ClientCredentials<'_>) {
+        set_credentials(WEB_PORT, endpoint, credentials).await;
+    }
+
     /// Calls the REST API, such as `GET` of `/api/clients/my-device/3/0/0`. Returns the status and
     /// the body, which is a string when it is not JSON.
     ///
@@ -102,6 +131,41 @@ impl LeshanServer {
     pub async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
         request(WEB_PORT, method, path, body).await
     }
+}
+
+fn base64(text: &Value) -> Vec<u8> {
+    let text = text.as_str().expect("it has this");
+    BASE64_STANDARD.decode(text).expect("it is Base64")
+}
+
+/// What a demo knows a client by.
+pub enum ClientCredentials<'a> {
+    /// A pre-shared key. Its identity is the client's name.
+    PreSharedKey(&'a [u8]),
+    /// A raw public key, a SubjectPublicKeyInfo in DER.
+    RawPublicKey(&'a [u8]),
+    /// A certificate, whose Common Name is the client's name. The demo also has to trust it: without
+    /// options it trusts any.
+    Certificate,
+}
+
+pub(crate) async fn set_credentials(
+    port: u16,
+    endpoint: &str,
+    credentials: &ClientCredentials<'_>,
+) {
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+    let (mode, details) = match credentials {
+        ClientCredentials::PreSharedKey(key) => {
+            ("psk", json!({"identity": endpoint, "key": hex(key)}))
+        }
+        ClientCredentials::RawPublicKey(key) => ("rpk", json!({"key": hex(key)})),
+        ClientCredentials::Certificate => ("x509", json!({})),
+    };
+    let security = json!({"endpoint": endpoint, "tls": {"mode": mode, "details": details}});
+    let path = "/api/security/clients/";
+    let (status, answer) = request(port, "PUT", path, Some(&security)).await;
+    assert_eq!(status, 200, "{answer}");
 }
 
 /// Calls the REST API of a demo, as [`LeshanServer::request`] says.

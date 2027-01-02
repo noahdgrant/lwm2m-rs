@@ -102,13 +102,25 @@ pub struct Params {
     /// How many messages may wait to be sent or acknowledged, and how many requests for a
     /// response, up to 32768. [`Exchanges::send`] fails past it.
     pub max_outstanding: usize,
-    /// How many received messages are remembered, to recognise a repeated one. Past it the
-    /// oldest is forgotten, so a peer cannot fill the memory. If it is a request sent again
-    /// after that, it is handed over again.
+    /// How many received messages are remembered with their answer, which one that is repeated gets
+    /// again. Each can take as much as the largest datagram sent. For a heap of 64 KiB, 8 is a good
+    /// limit, which is some 10 KiB.
     ///
-    /// The answer to a request is remembered with it, so each can take as much as the largest
-    /// datagram sent. For a heap of 64 KiB, 8 is a good limit, which is some 10 KiB.
+    /// The first to go is the oldest that has its answer. One that still waits for it goes only when all of
+    /// them do.
+    ///
+    /// Of those that went only the IDs are remembered: see [`max_remembered_ids`](Self::max_remembered_ids).
     pub max_remembered: usize,
+    /// How many IDs are remembered of the messages before the last
+    /// [`max_remembered`](Self::max_remembered), until up to 3 seconds before
+    /// [`exchange_lifetime`](Self::exchange_lifetime) is over. Such a message is not handed over again. It
+    /// gets an empty acknowledgement if that is what it got, and a Reset if it got an answer.
+    ///
+    /// Past this the oldest ID is forgotten, and its message is handed over again if it is sent again. So it
+    /// goes too when there are 16 records for each of `max_remembered`. A record has 16 bytes, and the IDs of 3
+    /// seconds that follow each other, or one. With the default of 64 that is up to 16 KiB for a peer, and
+    /// 2 KiB with 8.
+    pub max_remembered_ids: usize,
     /// How many options a received message may have, those that are there again included. One with
     /// more is rejected as one that is malformed is, with a Reset if it is confirmable (RFC 7252,
     /// section 4.2).
@@ -116,10 +128,14 @@ pub struct Params {
     /// An option can come in one byte, and takes many times that in memory. The default is good
     /// for a small device too.
     pub max_options: usize,
+    /// The most bytes that a message may have that is sent, up to [`MAX_MESSAGE`]. A longer one is
+    /// [`SendError::TooLarge`]. Set it with
+    /// [`limit_messages`](crate::blockwise::Params::limit_messages), which sees to the blocks too.
+    pub max_message: usize,
 }
 
 impl Default for Params {
-    /// The RFC's values, 64 for the limits it does not set, and 32 options. A Register with every
+    /// The RFC's values, 64 for the limits it does not set, 4096 IDs, and 32 options. A Register with every
     /// parameter, sent in blocks, has fewer than 20.
     fn default() -> Self {
         Self {
@@ -132,7 +148,9 @@ impl Default for Params {
             max_latency: Duration::from_secs(100),
             max_outstanding: 64,
             max_remembered: 64,
+            max_remembered_ids: 4096,
             max_options: 32,
+            max_message: MAX_MESSAGE,
         }
     }
 }
@@ -200,6 +218,11 @@ impl Params {
         Duration::from_micros(micros.div_ceil(self.probing_rate.max(1).into()))
     }
 
+    /// The most bytes that a message may have that is sent.
+    pub(crate) fn message_limit(&self) -> usize {
+        self.max_message.min(MAX_MESSAGE)
+    }
+
     fn outstanding_limit(&self) -> usize {
         self.max_outstanding.min(1 << 15)
     }
@@ -262,7 +285,8 @@ pub enum SendError {
     TokenInUse,
     /// Its token is longer than 8 bytes (RFC 7252, section 3).
     TokenLength,
-    /// It is larger than [`MAX_MESSAGE`], 1152 bytes, and what is large in it cannot go in blocks.
+    /// It is larger than [`Params::max_message`], 1152 bytes by default. Of one whose payload can go in
+    /// blocks, the rest leaves no room for the smallest.
     TooLarge,
     /// The request was already answered.
     Answered,
@@ -280,8 +304,8 @@ pub enum SendError {
     InProgress,
 }
 
-fn encode(packet: &Packet) -> Result<Vec<u8>, SendError> {
-    let datagram = packet.to_bytes_with_limit(MAX_MESSAGE);
+fn encode(packet: &Packet, params: &Params) -> Result<Vec<u8>, SendError> {
+    let datagram = packet.to_bytes_with_limit(params.message_limit());
     datagram.map_err(|_| SendError::TooLarge)
 }
 
@@ -291,7 +315,7 @@ impl fmt::Display for SendError {
             Self::Kind => "not a message that can be sent",
             Self::TokenInUse => "a request with the same token waits for its response",
             Self::TokenLength => "a token is at most 8 bytes",
-            Self::TooLarge => "too large for a datagram",
+            Self::TooLarge => "too large for a message, also in the smallest blocks",
             Self::Answered => "the request was already answered",
             Self::Full => "too many messages are outstanding",
             Self::TooFast => "too many messages were sent to the peer in a short time",
@@ -560,6 +584,8 @@ impl InFlight {
 /// A message received, remembered to recognise a repeated one (RFC 7252, section 4.5).
 struct Received {
     id: u16,
+    is_request: bool,
+    confirmable: bool,
     token: Vec<u8>,
     expires: Duration,
     /// The acknowledgement or the reset it was answered with, which a repeated one is answered with
@@ -568,6 +594,73 @@ struct Received {
     /// Whether it is a request that was answered, by `reply` or in a message of its own.
     answered: bool,
     observed: Observed,
+}
+
+impl Received {
+    /// Whether it waits for a response that is to go in a message of its own, or in the acknowledgement.
+    fn is_open(&self) -> bool {
+        self.is_request && self.confirmable && !self.answered
+    }
+}
+
+/// Messages received one after another, of which only the IDs are remembered.
+struct Older {
+    first: u16,
+    last: u16,
+    /// What each is answered with when it comes again, if it is confirmable. A reset when it had an
+    /// answer, which is not kept: the peer then knows at once that it gets none.
+    reply: Option<MessageType>,
+    /// When the peer may use the first ID again, in milliseconds. All are forgotten then, as no ID may be
+    /// taken for an old one once it is new.
+    expires: u64,
+}
+
+impl Older {
+    /// How many there may be for each message that is remembered as a whole.
+    const PER_RECEIVED: usize = 16;
+    /// How much later than the first the last may have come, in milliseconds. It is forgotten that much too
+    /// early.
+    const SPREAD: u64 = 3000;
+
+    fn of(received: &Received) -> Self {
+        let reply = match (received.reply.as_deref(), received.confirmable) {
+            (_, false) => None,
+            // An empty acknowledgement, or none yet as it is at work on it.
+            (None | Some([0x60, 0, _, _]), true) => Some(MessageType::Acknowledgement),
+            (Some(_), true) => Some(MessageType::Reset),
+        };
+        Self {
+            first: received.id,
+            last: received.id,
+            reply,
+            expires: millis(received.expires),
+        }
+    }
+
+    /// How many there are after the first.
+    fn others(&self) -> u16 {
+        self.last.wrapping_sub(self.first)
+    }
+
+    fn has(&self, id: u16) -> bool {
+        id.wrapping_sub(self.first) <= self.others()
+    }
+
+    /// Takes the next one in, if it is like these.
+    fn take(&mut self, next: &Self) -> bool {
+        let in_time = self.expires..=self.expires.saturating_add(Self::SPREAD);
+        let is_next = self.last.wrapping_add(1) == next.first
+            && self.reply == next.reply
+            && in_time.contains(&next.expires);
+        if is_next {
+            self.last = next.last;
+        }
+        is_next
+    }
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// What `reply` is to a request to observe (RFC 7641, section 4.4).
@@ -617,6 +710,8 @@ pub struct Exchanges {
     expected: Vec<Vec<u8>>,
     /// The oldest first.
     received: VecDeque<Received>,
+    /// What was received before those, the oldest first.
+    older: VecDeque<Older>,
     events: VecDeque<Event>,
 }
 
@@ -648,6 +743,7 @@ impl Exchanges {
             unanswered: Vec::new(),
             expected: Vec::new(),
             received: VecDeque::new(),
+            older: VecDeque::new(),
             events: VecDeque::new(),
         }
     }
@@ -702,7 +798,7 @@ impl Exchanges {
 
         let id = self.free_id();
         packet.header.message_id = id;
-        let datagram = encode(&packet)?;
+        let datagram = encode(&packet, &self.params)?;
         if !self.reuse.allows(id) {
             return Err(SendError::TooFast);
         }
@@ -775,7 +871,7 @@ impl Exchanges {
             Some(index) if confirmable && self.received[index].reply.is_none() => {
                 response.header.set_type(MessageType::Acknowledgement);
                 response.header.message_id = request.header.message_id;
-                let datagram = encode(&response)?;
+                let datagram = encode(&response, &self.params)?;
                 self.note_newer(request.get_token());
                 let received = &mut self.received[index];
                 received.reply = Some(datagram.clone());
@@ -984,6 +1080,7 @@ impl Exchanges {
             now: self.now,
             ready: self.ready,
             received: self.received,
+            older: self.older,
             ..Self::new(self.params, 0)
         }
     }
@@ -1658,6 +1755,12 @@ impl Exchanges {
             }
             return false;
         }
+        self.older.retain(|older| older.expires > millis(now));
+        if let Some(older) = self.older.iter().find(|older| older.has(id)) {
+            let reply = older.reply.filter(|_| confirmable);
+            self.ready.extend(reply.map(|kind| empty(kind, id)));
+            return false;
+        }
         match Kind::of(&packet) {
             Kind::Request => {
                 self.remember(&packet, confirmable, None, now);
@@ -1731,16 +1834,43 @@ impl Exchanges {
             self.params.non_lifetime()
         };
         if self.received.len() >= self.params.max_remembered {
-            self.received.pop_front();
+            // The response to one that is open needs its record (section 5.2.2).
+            let closed = self.received.iter().position(|it| !it.is_open());
+            if let Some(oldest) = self.received.remove(closed.unwrap_or(0)) {
+                self.note_older(Older::of(&oldest));
+            }
         }
         self.received.push_back(Received {
             id: packet.header.message_id,
+            is_request: Kind::of(packet) == Kind::Request,
+            confirmable,
             token: packet.get_token().to_vec(),
             expires: now.saturating_add(lifetime),
             reply,
             answered: false,
             observed: Observed::No,
         });
+    }
+
+    fn note_older(&mut self, next: Older) {
+        // That of the peer's last messages is the newest.
+        if !self.older.iter_mut().rev().any(|older| older.take(&next)) {
+            let limit = self.params.max_remembered.max(1);
+            if self.older.len() >= limit.saturating_mul(Older::PER_RECEIVED) {
+                self.older.pop_front();
+            }
+            self.older.push_back(next);
+        }
+        let ids = |older: &Older| usize::from(older.others()) + 1;
+        if self.older.iter().map(ids).sum::<usize>() > self.params.max_remembered_ids
+            && let Some(oldest) = self.older.front_mut()
+        {
+            if oldest.others() == 0 {
+                self.older.pop_front();
+            } else {
+                oldest.first = oldest.first.wrapping_add(1);
+            }
+        }
     }
 
     /// Where the record of a request is, while it is remembered.
@@ -3365,7 +3495,8 @@ mod tests {
             // Nothing waits for a time at which there may be more.
             assert_eq!(exchanges.poll_timeout(), None);
             // One to a confirmable request is not among them.
-            let asked = request(b"later");
+            let mut asked = request(b"later");
+            asked.header.message_id = count + 2;
             exchanges.receive(&bytes(&asked), START);
             assert_eq!(events(&mut exchanges), [Event::Request(asked.clone())]);
             exchanges.acknowledge(&asked);
@@ -3389,10 +3520,10 @@ mod tests {
         let end = START + 8 * lifetime;
         let mut now = START;
         while now < end {
-            // 60 a second of our own, and 600 requests.
+            // 60 a second of our own, and 360 requests, whose IDs come round again once they may.
             now += Duration::from_micros(1_000_000 / 60);
             let mut ids = vec![notify(&mut exchanges, now).unwrap()];
-            for _ in 0..10 {
+            for _ in 0..6 {
                 asked = asked.wrapping_add(1);
                 ids.extend(answer(&mut exchanges, asked, now));
             }
@@ -3761,6 +3892,218 @@ mod tests {
         assert_eq!(exchanges.received.len(), 64);
         // The oldest are the ones forgotten.
         assert_eq!(exchanges.received[0].id, 936);
+        // Of the others the IDs are left, in one record as they follow each other.
+        let [older] = exchanges.older.make_contiguous() else {
+            panic!("more than one");
+        };
+        assert_eq!((older.first, older.last), (0, 935));
+        // Those of a peer that takes them at random have a limit.
+        for id in 0..2000 {
+            let mut request = request(b"a");
+            request.header.message_id = 2000 + 7 * id;
+            exchanges.receive(&bytes(&request), START);
+        }
+        assert_eq!(exchanges.older.len(), 16 * 64);
+        assert_eq!(size_of::<Older>(), 16);
+    }
+
+    #[test]
+    fn the_number_of_message_ids_remembered_is_limited() {
+        for (limit, unconfirmed) in [(4096, false), (4096, true), (10, false), (0, false)] {
+            let params = Params {
+                max_remembered_ids: limit,
+                ..Params::default()
+            };
+            let mut exchanges = Exchanges::new(params, 1);
+            let of = |id| {
+                let mut asked = request(b"a");
+                if unconfirmed {
+                    asked.header.set_type(MessageType::NonConfirmable);
+                }
+                asked.header.message_id = id;
+                bytes(&asked)
+            };
+            let mut now = START;
+            for id in 0..=u16::MAX {
+                exchanges.receive(&of(id), now);
+                events(&mut exchanges);
+                now += Duration::from_millis(2);
+            }
+            let ids = exchanges
+                .older
+                .iter()
+                .map(|it| usize::from(it.others()) + 1);
+            assert_eq!(ids.sum::<usize>(), limit);
+            // The last of them are known, and all others are new.
+            let first = u16::MAX - 63 - limit as u16;
+            for id in first..first + limit.min(9) as u16 {
+                exchanges.receive(&of(id), now);
+                assert!(events(&mut exchanges).is_empty(), "{id}");
+            }
+            for id in (0..200).map(|id| id * 300) {
+                exchanges.receive(&of(id), now);
+                assert_eq!(events(&mut exchanges).len(), 1, "{id}");
+            }
+        }
+    }
+
+    /// RFC 7252, section 5.2.2.
+    #[test]
+    fn a_request_that_waits_for_its_response_is_not_forgotten_for_others() {
+        let params = Params {
+            max_remembered: 2,
+            max_remembered_ids: 0,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 1);
+        let of = |id: u16| {
+            let mut asked = request(b"a");
+            asked.header.message_id = id;
+            asked
+        };
+        let answer = || response(MessageType::Confirmable, 0, b"a");
+        exchanges.receive(&bytes(&of(0)), START);
+        exchanges.acknowledge(&of(0));
+        for id in 1..100 {
+            exchanges.receive(&bytes(&of(id)), START);
+            exchanges.respond(&of(id), answer()).unwrap();
+        }
+        events(&mut exchanges);
+        sent(&mut exchanges, START);
+        exchanges.receive(&bytes(&of(0)), START);
+        assert_eq!(sent(&mut exchanges, START), [header(ACK, 0)]);
+        assert!(events(&mut exchanges).is_empty());
+        let id = exchanges.respond(&of(0), answer()).unwrap();
+        assert!(id.is_some(), "it is in a message of its own");
+        // When all wait, the oldest goes.
+        for id in 200..300 {
+            exchanges.receive(&bytes(&of(id)), START);
+        }
+        assert_eq!(exchanges.received.len(), 2);
+    }
+
+    /// RFC 7252, section 4.4.
+    #[test]
+    fn a_message_id_is_new_again_as_soon_as_the_peer_may_use_it_again() {
+        let params = Params {
+            max_remembered: 2,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 1);
+        let of = |id: u16| {
+            let mut asked = request(b"a");
+            asked.header.message_id = id;
+            asked
+        };
+        let at = |id: u16| START + Duration::from_micros(700_100) * u32::from(id);
+        for id in 0..100 {
+            exchanges.receive(&bytes(&of(id)), at(id));
+            events(&mut exchanges);
+        }
+        for id in 0..100 {
+            exchanges.receive(&bytes(&of(id)), at(id) + LIFETIME);
+            assert_eq!(events(&mut exchanges), [Event::Request(of(id))]);
+        }
+    }
+
+    #[test]
+    fn the_ids_of_older_messages_are_known_on_the_next_connection_too() {
+        let params = Params {
+            max_remembered: 2,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 1);
+        let of = |id: u16| {
+            let mut asked = request(b"a");
+            asked.header.message_id = id;
+            bytes(&asked)
+        };
+        for id in 0..10 {
+            exchanges.receive(&of(id), START);
+        }
+        let mut exchanges = exchanges.into_unheard();
+        events(&mut exchanges);
+        exchanges.receive(&of(0), START);
+        assert!(events(&mut exchanges).is_empty());
+    }
+
+    /// RFC 7252, sections 4.2, 4.5 and 5.2.2.
+    #[test]
+    fn a_message_that_comes_again_is_known_also_when_its_answer_is_forgotten() {
+        let params = Params {
+            max_remembered: 2,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 1);
+        let of = |id: u16, kind| {
+            let mut asked = request(b"a");
+            asked.header.set_type(kind);
+            asked.header.message_id = id;
+            asked
+        };
+        let first = u16::MAX - 1;
+        // The one is answered, the next acknowledged, and the third is not confirmable.
+        let kinds = [
+            MessageType::Confirmable,
+            MessageType::Confirmable,
+            MessageType::NonConfirmable,
+        ];
+        for (at, kind) in (0..).zip(kinds) {
+            let asked = of(first.wrapping_add(at), kind);
+            exchanges.receive(&bytes(&asked), START);
+            match at {
+                0 => drop(exchanges.respond(&asked, response(kind, 0, b"a"))),
+                1 => exchanges.acknowledge(&asked),
+                _ => {}
+            }
+        }
+        for id in 100..1000 {
+            let asked = of(id, MessageType::Confirmable);
+            exchanges.receive(&bytes(&asked), START);
+            exchanges
+                .respond(&asked, response(MessageType::Confirmable, 0, b"a"))
+                .unwrap();
+        }
+        events(&mut exchanges);
+        sent(&mut exchanges, START);
+        let end = START + LIFETIME;
+        for now in [START, end - TICK] {
+            for (at, reply) in (0..).zip([Some(RST), Some(ACK), None]) {
+                let id = first.wrapping_add(at);
+                exchanges.receive(&bytes(&of(id, MessageType::Confirmable)), now);
+                let reply = reply.map(|reply| header(reply, id));
+                // One that is not confirmable is remembered for less long.
+                let is_new = at == 2 && now > START;
+                assert_eq!(sent(&mut exchanges, now), Vec::from_iter(reply), "{at}");
+                assert_eq!(events(&mut exchanges).len(), usize::from(is_new), "{at}");
+            }
+            exchanges.receive(&bytes(&of(500, MessageType::Confirmable)), now);
+            assert_eq!(sent(&mut exchanges, now), [header(RST, 500)]);
+            assert!(events(&mut exchanges).is_empty());
+        }
+        let again = of(500, MessageType::Confirmable);
+        exchanges.receive(&bytes(&again), end);
+        assert_eq!(events(&mut exchanges), [Event::Request(again)]);
+    }
+
+    /// IDs that come round are of new messages, also when all before followed each other.
+    #[test]
+    fn a_peer_that_never_pauses_can_use_its_ids_again() {
+        let params = Params {
+            max_remembered: 2,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 1);
+        let mut id = 0u16;
+        // Some 260 a second.
+        for number in 0..200_000u32 {
+            let mut asked = request(b"a");
+            asked.header.message_id = id;
+            exchanges.receive(&bytes(&asked), START + number * Duration::from_micros(3840));
+            assert_eq!(events(&mut exchanges).len(), 1, "{number}");
+            id = id.wrapping_add(1);
+        }
+        assert!(exchanges.older.len() < 100);
     }
 
     #[test]

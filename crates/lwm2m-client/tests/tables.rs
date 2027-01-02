@@ -77,10 +77,15 @@ fn the_objects_are_those_of_the_tables() {
         true,
         "0 mandatory String 0..255, 1 mandatory Boolean, 2 mandatory Integer 0..4, \
          3 mandatory Opaque, 4 mandatory Opaque, 5 mandatory Opaque, 6 Integer, 7 Opaque, \
-         8 Opaque, 9 String, 10 Integer, 11 Integer, 12 Integer, 13 Unsigned, 14 String, \
-         15 Unsigned, 16 multiple Unsigned, 17 ObjectLink",
-        "6 Integer, 7 Opaque, 8 Opaque, 9 String, 13 Unsigned, 14 String, 15 Unsigned, \
-         16 multiple Unsigned",
+         8 Opaque, 9 String, 10 Integer, 11 Integer, 12 Integer, 13 Unsigned 0..3, 14 String, \
+         15 Unsigned 0..3, 16 multiple Unsigned, 17 ObjectLink",
+        match cfg!(feature = "certificates") {
+            true => "6 Integer, 7 Opaque, 8 Opaque, 9 String",
+            false => {
+                "6 Integer, 7 Opaque, 8 Opaque, 9 String, 13 Unsigned 0..3, 14 String, \
+                 15 Unsigned 0..3, 16 multiple Unsigned"
+            }
+        },
     );
     compare(
         &Server::default(),

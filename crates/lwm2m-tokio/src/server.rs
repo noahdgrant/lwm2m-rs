@@ -224,14 +224,17 @@ impl<A: Clone + Ord> Server<A> {
         let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let abandoned = Arc::new(Notify::new());
-        let server = Self {
+        let handle = Self {
             commands,
             events: events.downgrade(),
             abandoned: Arc::clone(&abandoned),
             clock,
         };
+        let mut server = lwm2m_server::Server::with_access(config, OsRandom, access);
+        server.set_identity(T::identity);
+        server.set_max_message(T::max_message);
         let driver = ServerDriver {
-            server: lwm2m_server::Server::with_access(config, OsRandom, access),
+            server,
             transport,
             commands: received,
             events,
@@ -240,7 +243,7 @@ impl<A: Clone + Ord> Server<A> {
             abandoned,
             clock,
         };
-        (server, driver)
+        (handle, driver)
     }
 
     /// What happens from now on. Each receiver gets every event, unless it is slow: see the
