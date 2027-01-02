@@ -68,7 +68,7 @@ With the feature `dtls` a server can be reached over `coaps`, with a pre-shared 
 | DTLS | |
 |---|---|
 | DTLS 1.2 with TLS_PSK_WITH_AES_128_CCM_8 | Yes |
-| DTLS 1.2 with raw public keys and TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, on the curve P-256. They take 55 KiB of flash more in the example for the DWM3001CDK | With the feature `raw-public-keys` |
+| DTLS 1.2 with raw public keys and TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, on the curve P-256. They take 58 KiB of flash more in the example for the DWM3001CDK | With the feature `raw-public-keys` |
 | For registration and for bootstrap, and a key of its own for each server | Yes |
 | A new session when the server has lost or ended it, or the device has a new address | Yes |
 | To ask for a server by its name (SNI), with `with_server_name` of the keys or by its account. Anyone on the way can read it | Yes |

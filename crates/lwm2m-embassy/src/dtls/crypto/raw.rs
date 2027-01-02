@@ -1,17 +1,18 @@
 //! What TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8 needs besides, with raw public keys of the curve P-256 (RFC
 //! 7252, section 9.1.3.2).
 
-use alloc::boxed::Box;
-use core::fmt;
+use alloc::{boxed::Box, vec::Vec};
+use core::{cell::OnceCell, fmt};
 
 use dtls::{
-    CryptoError, CryptoOperation,
+    CryptoError, CryptoOperation, Error,
     crypto::{
         ActiveKeyExchange, Buf, CryptoProvider, Digest, Dtls12CipherSuite, FillRandom,
         HashAlgorithm, KeyProvider, NamedGroup, SignatureAlgorithm, SignatureVerifier, SigningKey,
-        SupportedKxGroup,
+        SupportedKxGroup, ValidatedCryptoProvider,
     },
 };
+use embassy_sync::blocking_mutex::CriticalSectionMutex;
 use p256::{
     AffinePoint, FieldBytes, PublicKey, SecretKey, ecdh,
     ecdsa::{
@@ -24,9 +25,29 @@ use p256::{
 
 use super::{Ccm8Suite, failed};
 
-/// The one without this is for sessions with a pre-shared key, as a configuration tries out all that its
-/// provider has.
-pub fn provider() -> CryptoProvider {
+/// What [`provider`] gives, once it was tried out.
+static TRIED: CriticalSectionMutex<OnceCell<ValidatedCryptoProvider>> =
+    CriticalSectionMutex::new(OnceCell::new());
+
+/// The cryptography, which is the same for all servers, and is tried out the first time that this is
+/// called. That computes for long, and nothing waits for it with the interrupts off: two threads may both
+/// do it.
+pub fn tried_provider() -> Result<ValidatedCryptoProvider, Error> {
+    if let Some(tried) = TRIED.lock(|tried| tried.get().cloned()) {
+        return Ok(tried);
+    }
+    let tried = provider().validated()?;
+    TRIED.lock(|first| {
+        // Another thread may have been faster. Theirs is the same.
+        let _ = first.set(tried.clone());
+    });
+    Ok(tried)
+}
+
+/// The one without this is for sessions with a pre-shared key, as all that a provider has is tried out.
+fn provider() -> CryptoProvider {
+    #[cfg(test)]
+    tests::MADE.set(tests::MADE.get() + 1);
     CryptoProvider {
         kx_groups: &[&P256],
         signature_verification: &Ecdsa,
@@ -199,6 +220,15 @@ impl SigningKey for Signer {
         SignatureAlgorithm::ECDSA
     }
 
+    /// The library compares it with what the device is to show. Without this it makes a signature for that and
+    /// verifies it, for each session.
+    fn public_key(&self) -> Option<Vec<u8>> {
+        let point = self.0.verifying_key().to_sec1_point(false);
+        // The 4 before them is there already.
+        let coordinates = point.as_bytes().strip_prefix(&[4])?;
+        Some([BEFORE_COORDINATES, coordinates].concat())
+    }
+
     fn hash_algorithm(&self) -> HashAlgorithm {
         HashAlgorithm::SHA256
     }
@@ -209,12 +239,20 @@ impl SigningKey for Signer {
 }
 
 #[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
+pub mod tests {
+    extern crate std;
 
-    use p256::elliptic_curve::sec1::ToSec1Point;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+
+    use p256::{elliptic_curve::sec1::ToSec1Point, pkcs8::EncodePublicKey};
 
     use super::*;
+
+    std::thread_local! {
+        /// How often this thread has made the provider, which has then to be tried out.
+        pub static MADE: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// With what comes of these random numbers, in turn.
     fn exchange(numbers: &[u8]) -> Box<dyn ActiveKeyExchange> {
@@ -225,6 +263,15 @@ mod tests {
         };
         let exchange = P256.start_exchange_with_rng(Buf::new(), &mut random);
         exchange.unwrap()
+    }
+
+    /// Otherwise each session computes for twice as long.
+    #[test]
+    fn a_private_key_knows_its_public_key() {
+        let key = SecretKey::from_slice(&[7; 32]).unwrap();
+        let expected = key.public_key().to_public_key_der().unwrap();
+        let signer = Signer(key.into());
+        assert_eq!(signer.public_key().as_deref(), Some(expected.as_bytes()));
     }
 
     /// Zero, and what is above the order of the group.

@@ -8,7 +8,10 @@ use core::{
     time::Duration,
 };
 
-use embassy_futures::select::{Either5, select5};
+use embassy_futures::{
+    select::{Either5, select5},
+    yield_now,
+};
 use embassy_net::{IpAddress, Stack, udp::PacketMetadata};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::Instant;
@@ -307,9 +310,16 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             self.endpoint.moved(now());
         }
         let mut is_back = false;
+        let mut has_computed = false;
         for line in lines {
             let Some(peer) = line.peer else { continue };
             let address = own_address(stack, &line.link.server);
+            let goes_on = address == line.last_address && line.link.is_connected();
+            if address != line.address && has_computed && !goes_on {
+                // It has its turn once the other tasks had theirs, and sends nothing until then.
+                line.link.address = None;
+                continue;
+            }
             line.link.address = address;
             if address == line.address {
                 continue;
@@ -325,6 +335,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             if !line.link.is_connected() {
                 line.link.connect(buffer, &mut Side { state: self, peer });
                 line.check();
+                has_computed |= line.link.has_computed();
             } else if is_same && self.is_settled(peer) {
                 is_back = true;
             } else if !is_same || !self.endpoint.has_outstanding(peer, now()) {
@@ -358,6 +369,8 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
     /// Sends what there is to send. A datagram that there is no network, no room or no socket for is
     /// lost, as it may be on its way. Waiting for room would let the servers make the device hold
     /// more and more answers.
+    ///
+    /// It ends early when a link has computed, as the other tasks then run first.
     fn transmit(
         &mut self,
         stack: &Stack<'_>,
@@ -365,9 +378,8 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         address: &mut impl FnMut(&O, u16) -> Option<Remote>,
         buffer: &mut [u8],
     ) {
-        loop {
-            let now = now();
-            let Some(transmit) = self.endpoint.poll_transmit(now) else {
+        while !has_computed(lines) {
+            let Some(transmit) = self.endpoint.poll_transmit(now()) else {
                 break;
             };
             match transmit {
@@ -785,6 +797,14 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                     timeout
                 }
             };
+            if has_computed(&lines) {
+                lines
+                    .iter_mut()
+                    .for_each(|line| line.link.forget_computed());
+                // The next server may have more of that to do. The other tasks go first.
+                yield_now().await;
+                continue;
+            }
             if !is_storing {
                 storing.set(self.begin_store(&mut store));
             }
@@ -833,7 +853,11 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
             state.collect();
             state.transmit(stack, lines, address, buffer);
             // No server gets to the objects while they are being stored.
-            if !may_receive || state.finished.is_some() || !state.receive(lines, buffer) {
+            if !may_receive
+                || state.finished.is_some()
+                || has_computed(lines)
+                || !state.receive(lines, buffer)
+            {
                 break;
             }
         }
@@ -1121,6 +1145,11 @@ fn own_addresses(stack: &Stack<'_>) -> [Option<IpAddress>; 2] {
         #[cfg(not(feature = "proto-ipv6"))]
         None,
     ]
+}
+
+/// Whether one of them may have computed for long since the other tasks have run.
+fn has_computed(lines: &[Line<'_>]) -> bool {
+    lines.iter().any(|line| line.link.has_computed())
 }
 
 /// Waits until there is a datagram of a peer.

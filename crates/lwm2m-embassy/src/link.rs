@@ -145,6 +145,9 @@ pub(crate) struct Link<'a> {
     pub address: Option<IpAddress>,
     #[cfg(feature = "dtls")]
     secure: Option<Secure>,
+    /// What [`Self::has_computed`] gives.
+    #[cfg(feature = "raw-public-keys")]
+    has_computed: bool,
 }
 
 /// Gives the machine what a session says, or its end. Gives whether a datagram has left with it.
@@ -226,6 +229,8 @@ impl<'a> Link<'a> {
             address: None,
             #[cfg(feature = "dtls")]
             secure: None,
+            #[cfg(feature = "raw-public-keys")]
+            has_computed: false,
         }
     }
 
@@ -289,6 +294,10 @@ impl<'a> Link<'a> {
         }
         #[cfg(feature = "dtls")]
         {
+            #[cfg(feature = "raw-public-keys")]
+            {
+                self.has_computed |= self.has_raw_public_keys() && self.is_connecting();
+            }
             let (server, has_network) = (self.server, self.address.is_some());
             if let Some(secure) = &mut self.secure {
                 step(
@@ -297,7 +306,7 @@ impl<'a> Link<'a> {
                     has_network,
                     secure,
                     machine,
-                    |session, said| session.receive(length, buffer, now(), said),
+                    |session, said| session.receive(length, buffer, now, said),
                 );
                 return true;
             }
@@ -332,6 +341,23 @@ impl<'a> Link<'a> {
             };
         }
         transmit(&self.socket, self.to(), datagram)
+    }
+
+    /// Whether it has made a session with raw public keys, or got a datagram of its handshake, since
+    /// [`Self::forget_computed`]. Each may compute for long.
+    pub fn has_computed(&self) -> bool {
+        #[cfg(feature = "raw-public-keys")]
+        return self.has_computed;
+        #[cfg(not(feature = "raw-public-keys"))]
+        false
+    }
+
+    /// To be called before the other tasks run.
+    pub fn forget_computed(&mut self) {
+        #[cfg(feature = "raw-public-keys")]
+        {
+            self.has_computed = false;
+        }
     }
 
     /// Whether datagrams get to the server as soon as they are sent. Otherwise there has to be a
@@ -373,6 +399,10 @@ impl Link<'_> {
             if core::mem::take(&mut secure.needs_port) {
                 self.bind();
             }
+            #[cfg(feature = "raw-public-keys")]
+            {
+                self.has_computed |= self.has_raw_public_keys();
+            }
             self.handle_timeout(buffer, machine);
         }
     }
@@ -406,6 +436,12 @@ impl Link<'_> {
         }
         self.handle_timeout(buffer, machine);
         self.poll_timeout()
+    }
+
+    #[cfg(feature = "raw-public-keys")]
+    fn has_raw_public_keys(&self) -> bool {
+        let setup = self.secure.as_ref().map(|secure| &secure.config);
+        setup.is_some_and(|setup| (setup.as_ref()).is_ok_and(Setup::has_raw_public_keys))
     }
 
     fn session(&self) -> Option<&Session> {

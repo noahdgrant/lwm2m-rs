@@ -169,13 +169,24 @@
 //!   refused.
 //! - With a server that shows another key there is no session, and `Client::dtls_failure` has
 //!   `DtlsFailure::OtherPublicKey`.
-//! - It takes more. In the example for the DWM3001CDK that is 55 KiB of flash. In an emulated Cortex-M4F,
+//! - It takes more. In the example for the DWM3001CDK that is 58 KiB of flash. In an emulated Cortex-M4F,
 //!   the session alone took 5.2 KiB of the heap at most in its handshake, and not 2.8 KiB, and 11.4 KiB of
 //!   the stack, and not 8.5 KiB.
-//! - It computes for long, and **nothing else in the same executor runs meanwhile**. With
-//!   `opt-level = "z"` that was some 160 million instructions before the first session of each `run`, where
-//!   the cryptography is tried out, and 60 million in a handshake that does not go on with an earlier
-//!   session. At 64 MHz these are 2.5 seconds and 1 second at least. A watchdog has to wait for longer.
+//! - It computes for long, and **nothing else in the same executor runs meanwhile**. These are the
+//!   numbers with `opt-level = "z"` in that emulator, and the least that they take at 64 MHz:
+//!
+//!   | When | Instructions | At 64 MHz |
+//!   |---|---|---|
+//!   | Before the first session since the chip started, where the cryptography is tried out | 72 million | 1.1 s |
+//!   | Before each session, for the keys of its account | 56 million | 0.9 s |
+//!   | In a handshake, nearly all of it for one datagram | 59 million | 0.9 s |
+//!   | In one that goes on with an earlier session | 0.4 million | 6 ms |
+//!
+//!   So the first connection takes 2 seconds at once and then 0.9, each other server 0.9 and 0.9, and a
+//!   new session with the same server 0.9, and 0.9 more when it does not go on with the last one. Other
+//!   tasks run between these steps, also when an `Endpoint` does them for several servers, but not
+//!   between the first two in the table. A watchdog has to wait for clearly longer than 2 seconds, or
+//!   longer still with a slower clock.
 //!
 //! ## The randomness has to be good
 //!

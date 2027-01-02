@@ -35,6 +35,13 @@ pub(crate) struct Setup {
     outlasts_alerts: bool,
 }
 
+#[cfg(feature = "raw-public-keys")]
+impl Setup {
+    pub fn has_raw_public_keys(&self) -> bool {
+        self.credentials.is_some()
+    }
+}
+
 /// What a session with the server that has these keys is made with. The key and the name were checked
 /// before. If that let something through that the library does not take, only the session fails.
 pub(crate) fn configure(keys: DtlsKeys, version: ProtocolVersion) -> Result<Setup, DtlsFailure> {
@@ -52,8 +59,9 @@ pub(crate) fn configure(keys: DtlsKeys, version: ProtocolVersion) -> Result<Setu
         }
         #[cfg(feature = "raw-public-keys")]
         DtlsKeys::RawPublicKeys(keys) => {
+            let provider = crypto::raw::tried_provider().map_err(|_| DtlsFailure::Unusable)?;
             let config = Config::builder()
-                .with_crypto_provider(crypto::raw::provider())
+                .with_validated_crypto_provider(provider)
                 .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8]);
             let options = keys.options.clone();
             credentials = Some(keys.into_credentials());
@@ -194,14 +202,18 @@ impl Session {
 
     /// Takes a datagram from the server, which is at the start of the buffer and has this length.
     /// The rest of the work is done in the buffer.
+    ///
+    /// `now` is asked again after a datagram of the handshake: with raw public keys it may take a second or
+    /// more to work on that, and the wait for an answer begins when the next flight is sent (RFC 6347,
+    /// section 4.2.4.1).
     pub fn receive(
         &mut self,
         length: usize,
         buffer: &mut [u8],
-        now: Duration,
+        now: impl Fn() -> Duration,
         said: impl FnMut(Said<'_>),
     ) -> Result<(), DtlsFailure> {
-        if let Err(failure) = self.advance(now) {
+        if let Err(failure) = self.advance(now()) {
             return self.fail(failure, buffer, said);
         }
         let datagram = buffer.get(..length).unwrap_or_default();
@@ -228,9 +240,13 @@ impl Session {
             }
             self.alert = Some(description);
         }
+        let result = match result {
+            Ok(()) if !self.is_connected => self.advance(now()),
+            result => result.map_err(DtlsFailure::from),
+        };
         match result {
             Ok(()) => self.poll(buffer, said),
-            Err(error) => self.fail(error.into(), buffer, said),
+            Err(failure) => self.fail(failure, buffer, said),
         }
     }
 
@@ -340,9 +356,13 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use core::cell::Cell;
+
     use dtls::{
         ConfigBuilder, Dtls, SessionStore, SessionTicketKey, crypto::rust_crypto::default_provider,
     };
+
+    use lwm2m_core::dtls::HandshakeParams;
 
     use super::*;
     use crate::PreSharedKey;
@@ -392,12 +412,47 @@ mod tests {
     fn a_handshake_goes_in_datagrams_of_the_size_that_is_set() {
         let now = Duration::from_secs(1);
         for (size, expected) in [(1150, 1000..=1150), (508, 400..=508)] {
-            let handshake = lwm2m_core::dtls::HandshakeParams::DEFAULT.with_max_datagram(size);
+            let handshake = HandshakeParams::DEFAULT.with_max_datagram(size);
             let key = PreSharedKey::new([b'a'; 1024], [7; 16]).unwrap();
             let key = key.with_handshake(handshake);
-            let (_, _, longest) = connected_as(key, |config| config, None, now);
+            let (_, _, longest) = connected_as(key, |config| config, None, now, Duration::ZERO);
             assert!(expected.contains(&longest), "{longest}");
         }
+    }
+
+    /// RFC 6347, section 4.2.4.1. Otherwise a device that computes for longer than it waits sends each
+    /// flight twice.
+    #[test]
+    fn the_wait_for_an_answer_begins_once_the_computing_is_done() {
+        let key = PreSharedKey::new("device", [7; 16]).unwrap();
+        let computing = Duration::from_secs(3);
+        connected_as(key, |config| config, None, computing, computing);
+    }
+
+    /// It takes seconds on a microcontroller.
+    #[cfg(feature = "raw-public-keys")]
+    #[test]
+    fn the_cryptography_of_raw_public_keys_is_tried_out_once_for_all_servers() {
+        use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
+
+        use super::crypto::raw::tests::MADE;
+        use crate::{RawKeyPair, RawPublicKey, RawPublicKeys};
+
+        let keys = |number| {
+            let key = p256::SecretKey::from_slice(&[number; 32]).unwrap();
+            let public = key.public_key().to_public_key_der().unwrap();
+            let public = RawPublicKey::new(public.into_vec()).unwrap();
+            let private = key.to_pkcs8_der().unwrap().as_bytes().to_vec();
+            RawPublicKeys::new(RawKeyPair::new(public.clone(), private).unwrap(), public)
+        };
+        configure(keys(1).into(), ProtocolVersion::V1_1).unwrap();
+        // Another test may have been the first.
+        let made = MADE.get();
+        assert!(made <= 1);
+        for number in 1..5 {
+            configure(keys(number).into(), ProtocolVersion::V1_1).unwrap();
+        }
+        assert_eq!(MADE.get(), made);
     }
 
     /// The same with a server that has this too. The device asks it to go on with the last session.
@@ -407,16 +462,18 @@ mod tests {
         now: Duration,
     ) -> (Box<Session>, Dtls) {
         let key = PreSharedKey::new("device", [7; 16]).unwrap();
-        let (device, server, _) = connected_as(key, with, last, now);
+        let (device, server, _) = connected_as(key, with, last, now, Duration::ZERO);
         (device, server)
     }
 
-    /// The same with this key. It also gives how long the longest datagram of the device was.
+    /// The same with this key, and with a device that computes for this long when it gets a datagram. It also
+    /// gives how long the longest datagram of the device was.
     fn connected_as(
         key: PreSharedKey,
         with: impl FnOnce(ConfigBuilder) -> ConfigBuilder,
         last: Option<&dtls::Session>,
-        now: Duration,
+        mut now: Duration,
+        computing: Duration,
     ) -> (Box<Session>, Dtls, usize) {
         let setup = configure(key.into(), ProtocolVersion::V1_1).unwrap();
         let seed = 1 + u8::from(last.is_some());
@@ -442,7 +499,13 @@ mod tests {
             for datagram in poll(&mut server).0 {
                 buffer[..datagram.len()].copy_from_slice(&datagram);
                 let said = |said: Said<'_>| note(&mut sent, said);
-                (device.receive(datagram.len(), &mut buffer, now, said)).unwrap();
+                let clock = Cell::new(now);
+                // The first time that it asks is before the computing.
+                let ask = || clock.replace(now + computing);
+                (device.receive(datagram.len(), &mut buffer, ask, said)).unwrap();
+                now += computing;
+                let least = HandshakeParams::DEFAULT.first_wait() * 7 / 10;
+                assert!(device.is_connected || device.timeout >= now + least);
             }
         }
         // When a session goes on, the last message is that of the device.

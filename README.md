@@ -291,7 +291,7 @@ Where to protect more would break a MUST of LwM2M, the default is what the text 
 
 ### What is not
 
-- A bootstrap server that connects over DTLS to a device on a microcontroller. There it can only start a bootstrap in a session that the device has made to wait for that, as our `Endpoint` does with `listen`.
+- A bootstrap server that connects over DTLS to a device on a microcontroller, as one of LwM2M 1.0 may. The device would have to be a DTLS server too, which takes flash and RAM for an optional mode. There it can only start a bootstrap in a session that the device has made to wait for that, as our `Endpoint` does with `listen`.
 - The Echo option with Leshan 2.0.0-M18, which does not know it. Asking for it is off by default. Once your code turns it on, Leshan's servers cannot write to a client or bootstrap it, and Leshan's client cannot register or bootstrap with a server.
 - LwM2M 1.2. A client that registers as 1.2 is refused.
 - Getting a firmware package from the URI that a server gives. The application does that, and the Firmware Update object says how it went.
@@ -301,7 +301,6 @@ Where to protect more would break a MUST of LwM2M, the default is what the text 
 - Certificates below an authority that may only sign for some directory names, unless your workspace has the two lines below.
 - Another certificate for each name that clients ask a server for. A server has one.
 - DTLS with certificates on a microcontroller.
-- Over DTLS, a bootstrap that the bootstrap server of LwM2M 1.0 starts by connecting to a microcontroller. The device would have to be a DTLS server too, which takes flash and RAM for an optional mode. The server can start one in a session that the device has made.
 - DTLS Connection ID. A client whose address changes needs a new handshake. It does that by itself when the address is its own. One that a NAT gives it, it cannot see, and it finds out when its next Update gets no answer.
 - To resume a DTLS session after a restart, or where a server connects to a device. Otherwise our clients and servers do, for 24 hours from the full handshake at most.
 - DTLS with a peer that does not have the Extended Master Secret (RFC 7627). It cannot connect. Nor can our client connect to a server that does not acknowledge the extension `renegotiation_info` (RFC 5746).

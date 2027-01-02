@@ -337,14 +337,17 @@ mod tests {
         let pair = RawKeyPair::new(public(), decode(PRIVATE)).unwrap();
         let keys = RawPublicKeys::new(pair.clone(), other().0);
         let keys = keys.with_server_name("example.com").unwrap();
-        for text in [format!("{pair:?}"), format!("{keys:?}")] {
-            assert!(text.contains(PUBLIC), "{text}");
-            assert!(!text.contains("9f352da1"), "{text}");
-            assert!(
-                !text.contains(&format!("{:?}", &decode(PRIVATE)[..9])),
-                "{text}"
-            );
-        }
+        assert_eq!(
+            format!("{pair:?}"),
+            format!("RawKeyPair {{ public_key: RawPublicKey({PUBLIC}), .. }}")
+        );
+        let server = &keys.server;
+        assert_eq!(
+            format!("{keys:?}"),
+            format!(
+                "RawPublicKeys {{ own: RawPublicKey({PUBLIC}), server: {server:?}, server_name: \"example.com\", .. }}"
+            )
+        );
         let wrong = keys.with_server_name("two words").map(drop);
         assert_eq!(wrong, Err(InvalidRawPublicKey::ServerName));
     }

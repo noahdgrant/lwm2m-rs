@@ -9,4 +9,6 @@ rustflags = [
   # For the feature dtls. A dependency has the crate getrandom, which has nothing for this target, and
   # nothing calls it.
   "--cfg", 'getrandom_backend="custom"',
+  # SHA-256 in 6 KiB less of the flash and as fast: without that raw public keys do not fit.
+  "--cfg", 'sha2_backend_soft="compact"',
 ]

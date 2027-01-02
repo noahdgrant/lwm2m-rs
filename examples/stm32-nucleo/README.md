@@ -25,8 +25,8 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 |---|---|---|
 | With the client | 437 KiB | 86 KiB |
 | With bootstrap and two servers (`--features bootstrap`) | 556 KiB | 161 KiB |
-| With the client and DTLS (`--features dtls`) | 528 KiB | 102 KiB |
-| With bootstrap, two servers and DTLS (`--features bootstrap,dtls`) | 651 KiB | 185 KiB |
+| With the client and DTLS (`--features dtls`) | 532 KiB | 102 KiB |
+| With bootstrap, two servers and DTLS (`--features bootstrap,dtls`) | 654 KiB | 185 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
 Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 128 KiB, and 16 KiB for three sockets. With DTLS the heap of the client is 80 KiB, and that of bootstrap 152 KiB: [below](#with-dtls) is why.

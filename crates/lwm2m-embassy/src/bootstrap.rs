@@ -68,9 +68,13 @@ const ECDHE_ECDSA_AES128_CCM_8: u16 = 0xC0AE;
 /// the device bootstrap again and again could have it keep more each time.
 ///
 /// The accounts of a server are some 20 values and 800 bytes of that, so this is enough for two or
-/// three servers with pre-shared keys. Make `max_values`, `max_configuration_size`, `transfers.max_request_body` and
-/// `max_stored_size` larger for more, for certificates, or for other objects that the bootstrap
-/// server is to write.
+/// three servers with pre-shared keys. With raw public keys they are 950 bytes when the bootstrap server
+/// writes 11 values for each, as ours does, and three servers fit. When it writes all 23 values that
+/// there are, they are 1.3 KiB and only two fit: three need a `max_values` of 70 and a
+/// `max_stored_size` of 5 KiB. Each server also needs a socket: see [`Endpoint`](crate::Endpoint).
+///
+/// Make `max_values`, `max_configuration_size`, `transfers.max_request_body` and `max_stored_size`
+/// larger for more, for certificates, or for other objects that the bootstrap server is to write.
 ///
 /// [`Config::protected`] of it turns on what protects the device and breaks a rule of the
 /// specification.

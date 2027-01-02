@@ -16,7 +16,7 @@ trap 'rm -f "$log"' EXIT
 explain() {
   if grep -q "will not fit in region 'FLASH'" "$log"; then
     echo "$1 with the features \"$2\" no longer fits into the flash of its chip: the linker says above by" \
-      "how much. Something that it uses has grown. With raw-public-keys only some 2 KiB were left: see" \
+      "how much. Something that it uses has grown. With raw-public-keys fewer than 5 KiB were left: see" \
       "the README of the example." >&2
   fi
   exit 1
