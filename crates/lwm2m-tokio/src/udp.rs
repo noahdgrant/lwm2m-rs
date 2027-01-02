@@ -648,29 +648,37 @@ mod local {
                 .address
                 .and_then(|address| socket_address(&address))
                 .ok_or(io::ErrorKind::InvalidData)?;
-            let mut local = None;
-            let mut is_shared = false;
-            for control in message.cmsgs()? {
-                match control {
-                    ControlMessageOwned::Ipv4PacketInfo(info) => {
-                        // The address of ours for it, which is another one than it was sent to when
-                        // that is a multicast or a broadcast one.
-                        is_shared |= info.ipi_addr.s_addr != info.ipi_spec_dst.s_addr;
-                        let bits = u32::from_be(info.ipi_spec_dst.s_addr);
-                        // An IPv6 socket needs the mapped one, which it has too.
-                        local.get_or_insert(IpAddr::V4(Ipv4Addr::from_bits(bits)));
-                    }
-                    ControlMessageOwned::Ipv6PacketInfo(info) => {
-                        let sent_to = IpAddr::V6(info.ipi6_addr.s6_addr.into());
-                        is_shared |= sent_to.to_canonical().is_multicast();
-                        local = Some(sent_to);
-                    }
-                    _ => {}
-                }
-            }
+            let (local, is_shared) = sent_to(message.cmsgs()?);
             Ok((!is_shared).then_some((message.bytes, UdpPeer { address, local })))
         };
         socket.async_io(Interest::READABLE, receive).await
+    }
+
+    /// The address of ours that a datagram was sent to, and whether it was to others too.
+    pub(super) fn sent_to(
+        controls: impl Iterator<Item = ControlMessageOwned>,
+    ) -> (Option<IpAddr>, bool) {
+        let mut local = None;
+        let mut is_shared = false;
+        for control in controls {
+            match control {
+                ControlMessageOwned::Ipv4PacketInfo(info) => {
+                    // The address of ours for it, which is another one than it was sent to when that is
+                    // a multicast or a broadcast one.
+                    is_shared |= info.ipi_addr.s_addr != info.ipi_spec_dst.s_addr;
+                    let bits = u32::from_be(info.ipi_spec_dst.s_addr);
+                    // An IPv6 socket needs the mapped one, which it has too.
+                    local.get_or_insert(IpAddr::V4(Ipv4Addr::from_bits(bits)));
+                }
+                ControlMessageOwned::Ipv6PacketInfo(info) => {
+                    let address = IpAddr::V6(info.ipi6_addr.s6_addr.into());
+                    is_shared |= address.to_canonical().is_multicast();
+                    local = Some(address);
+                }
+                _ => {}
+            }
+        }
+        (local, is_shared)
     }
 
     pub async fn send(socket: &UdpSocket, to: &UdpPeer, datagram: &[u8]) -> io::Result<()> {
@@ -813,6 +821,31 @@ mod tests {
                 let local = peer.local.map(|local| local.to_canonical());
                 assert_eq!(local, Some(own.parse().unwrap()));
             }
+        }
+    }
+
+    // No multicast goes over the loopback device with IPv6, so this is what the socket says of one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_datagram_by_multicast_is_known_with_ipv6_too() {
+        use nix::{libc, sys::socket::ControlMessageOwned};
+        for (to, is_shared) in [
+            ("ff02::fd", true),
+            ("ff05::fd", true),
+            ("::ffff:224.0.1.187", true),
+            ("2001:db8::1", false),
+            ("::ffff:192.0.2.1", false),
+        ] {
+            let address: std::net::Ipv6Addr = to.parse().unwrap();
+            let info = libc::in6_pktinfo {
+                ipi6_addr: libc::in6_addr {
+                    s6_addr: address.octets(),
+                },
+                ipi6_ifindex: 0,
+            };
+            let control = ControlMessageOwned::Ipv6PacketInfo(info);
+            let sent_to = local::sent_to([control].into_iter());
+            assert_eq!(sent_to, (Some(address.into()), is_shared), "{to}");
         }
     }
 
