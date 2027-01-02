@@ -1975,7 +1975,6 @@ fn not_observed<A>(id: ObservationId, again: bool, error: RequestError) -> Event
     Event::Observed { id, result }
 }
 
-/// Whether this is a method that something here has.
 /// What an answer says of how the device can fetch a firmware package, if it is to a request for all of
 /// that.
 fn protocols(expected: Expected, answer: &Result<Answer, RequestError>) -> Option<Protocols> {
@@ -1991,6 +1990,7 @@ fn protocols(expected: Expected, answer: &Result<Answer, RequestError>) -> Optio
     }
 }
 
+/// Whether this is a method that something here has.
 fn is_known(method: MessageClass) -> bool {
     matches!(
         method,
