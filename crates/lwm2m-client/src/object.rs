@@ -791,7 +791,8 @@ impl Resource {
     ///
     /// When no server can write it, it is what only the device knows, such as what a sensor measures. A
     /// Bootstrap-Write of it is taken, as the specification has it (LwM2M Core 1.1, section 6.1.7.5), and
-    /// the value there is stays that of the device: the object is not told. **When a server can write it,
+    /// the value there is stays that of the device: the object is not told. In an instance that is not
+    /// there it gets 4.00, as the device has no value for it. **When a server can write it,
     /// a bootstrap server can too**, and the object gets the value.
     ///
     /// With [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a

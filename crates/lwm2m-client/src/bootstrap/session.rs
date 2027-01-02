@@ -372,6 +372,11 @@ impl Session {
             }
         };
         let only_configurable = self.only_configurable;
+        let mut view = View {
+            objects: &mut *objects,
+            changes: &self.changes,
+        };
+        let is_there = instance.is_some_and(|id| view.instances(object).contains(&id));
         let target =
             find(objects, object).filter(|found| is_open_to_bootstrap(*found, only_configurable));
         let Some(target) = target else {
@@ -449,7 +454,8 @@ impl Session {
             }
         }
         for resource in &own {
-            if id == Some(resource.id) && !resource.mandatory && !has_it {
+            // An instance cannot be made with what only the device can say.
+            if id == Some(resource.id) && !(is_there && (has_it || resource.mandatory)) {
                 return Err(wrong("the device does not have the resource"));
             }
             for values in written.values_mut() {
@@ -517,6 +523,10 @@ impl Session {
                 continue;
             }
             if id.is_some() {
+                if values.is_empty() {
+                    // It is of the device itself, which is not told.
+                    continue;
+                }
                 let there = there.contains(&instance);
                 self.changes.update(object, instance, values, there);
             } else {

@@ -1581,6 +1581,80 @@ fn what_only_the_device_knows_is_not_written() {
     assert_eq!(changes.of(3304), Some(&BTreeMap::from([(0, written)])));
 }
 
+/// Sensors, each with what it measures and a name.
+struct Sensors(Vec<u16>);
+
+impl Object for Sensors {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[
+            Resource::read(1, ValueType::Float).mandatory().fixed(),
+            Resource::read_write(2, ValueType::String),
+        ];
+        Definition::new(3399, RESOURCES).multiple().configurable()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.clone()
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Ok(1.5.into())
+    }
+
+    fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
+        true
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        for (instance, change) in changes {
+            self.0.retain(|id| *id != instance);
+            if change != Change::Delete {
+                self.0.push(instance);
+            }
+        }
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn no_instance_is_made_or_changed_by_a_write_of_what_only_the_device_knows() {
+    let mut setup = Setup::new();
+    setup.more = vec![Box::new(Sensors(vec![0, 1]))];
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    let measured = |id| [Node::new(Path::Resource(3399, id, 1), 7.5.into())];
+    assert_eq!(
+        setup.write("/3399/4/1", &measured(4)),
+        ResponseType::BadRequest
+    );
+    assert_eq!(
+        setup.write("/3399/0/1", &measured(0)),
+        ResponseType::Changed
+    );
+    // One that is there by now, and one that is there no more.
+    let name = [Node::new(Path::Resource(3399, 5, 2), "attic".into())];
+    assert_eq!(setup.write("/3399/5", &name), ResponseType::Changed);
+    assert_eq!(
+        setup.write("/3399/5/1", &measured(5)),
+        ResponseType::Changed
+    );
+    assert_eq!(setup.delete("/3399/1"), ResponseType::Deleted);
+    assert_eq!(
+        setup.write("/3399/1/1", &measured(1)),
+        ResponseType::BadRequest
+    );
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let Event::Finished { changes, .. } = setup.event() else {
+        panic!("it goes on");
+    };
+    let named = Change::Replace(Values::from([(2, "attic".into())]));
+    let expected = BTreeMap::from([(1, Change::Delete), (5, named)]);
+    assert_eq!(changes.of(3399), Some(&expected));
+}
+
 #[test]
 fn links_may_be_to_what_is_written_later_and_have_to_be_links() {
     let mut setup = Setup::new();
